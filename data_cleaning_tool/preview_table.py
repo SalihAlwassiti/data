@@ -15,11 +15,14 @@ def rebuild_preview_header_bar(
 ):
     """Render column headers directly as lightweight Canvas items for fast horizontal scrolling."""
     header_canvas.delete("all")
+    header_h = max(26, header_bold_font.metrics("linespace") + 10)
+    y_center = header_h / 2.0
 
     if not columns:
-        header_canvas.configure(scrollregion=(0, 0, 0, 26))
+        header_canvas.configure(height=header_h, scrollregion=(0, 0, 0, header_h))
         return
 
+    header_canvas.configure(height=header_h)
     x = 0
     for col in columns:
         stats = stats_by_column.get(col)
@@ -49,20 +52,20 @@ def rebuild_preview_header_bar(
             col_width = max(72, name_w + 8)
 
         header_canvas.create_rectangle(
-            x, 0, x + col_width, 26, fill="#f0f0f0", outline="#cccccc", width=1
+            x, 0, x + col_width, header_h, fill="#2b2d30", outline="#3e4247", width=1
         )
         header_canvas.create_text(
-            x + 5, 13, text=col, font=header_bold_font, fill="#111111", anchor="w"
+            x + 5, y_center, text=col, font=header_bold_font, fill="#dce4ee", anchor="w"
         )
 
         if stats:
             cur_x = x + name_w
             header_canvas.create_rectangle(
-                cur_x, 4, cur_x + null_w, 22, fill=null_bg, outline=""
+                cur_x, 4, cur_x + null_w, header_h - 4, fill=null_bg, outline=""
             )
             header_canvas.create_text(
                 cur_x + null_w / 2.0,
-                13,
+                y_center,
                 text=null_text,
                 font=stat_bold_font if stats["null_pct_val"] > 0 else stat_font,
                 fill=null_fg,
@@ -71,11 +74,11 @@ def rebuild_preview_header_bar(
             cur_x += null_w + 2
 
             header_canvas.create_rectangle(
-                cur_x, 4, cur_x + blank_w, 22, fill=blank_bg, outline=""
+                cur_x, 4, cur_x + blank_w, header_h - 4, fill=blank_bg, outline=""
             )
             header_canvas.create_text(
                 cur_x + blank_w / 2.0,
-                13,
+                y_center,
                 text=blank_text,
                 font=stat_bold_font if stats["blank_pct_val"] > 0 else stat_font,
                 fill=blank_fg,
@@ -86,17 +89,17 @@ def rebuild_preview_header_bar(
             if uniq_text is not None:
                 header_canvas.create_text(
                     cur_x + 2,
-                    13,
+                    y_center,
                     text=uniq_text,
                     font=stat_font,
-                    fill="#333333",
+                    fill="#9ca3af",
                     anchor="w",
                 )
 
         tree.column(col, width=col_width, minwidth=col_width, anchor="w", stretch=False)
         x += col_width
 
-    header_canvas.configure(scrollregion=(0, 0, x, 26))
+    header_canvas.configure(scrollregion=(0, 0, x, header_h))
     header_canvas.xview_moveto(0)
 
 

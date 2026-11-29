@@ -6,6 +6,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import tkinter.font as tkfont
 
+import customtkinter as ctk
+
 if __package__:
     from . import cleaning_rules, cleaning_workers, preview_table
     from .cleaning_workers import PREVIEW_ROW_LIMIT
@@ -58,8 +60,45 @@ RULE_OPTIONS = [
     ("dedup_var", "Dedup Col", "Dedup"),
 ]
 
+# Dark Mode Palette
+BG_WINDOW = "#242424"
+BG_CARD = "#2b2b2b"
+BG_SURFACE = "#1b1d1f"
+BG_HEADER = "#232528"
+BG_INPUT = "#343638"
+BG_INPUT_HOVER = "#43464a"
+BG_BUTTON = "#363a40"
+BG_BUTTON_HOVER = "#454a52"
+BG_DISABLED = "#26282a"
+BORDER_SUBTLE = "#3e4247"
+BORDER_INPUT = "#565b5e"
+BORDER_DISABLED = "#35383d"
 
-SCROLL_BIND_TAG = "RulesCanvasScroll"
+TEXT_PRIMARY = "#dce4ee"
+TEXT_SECONDARY = "#9ca3af"
+TEXT_NUMERIC = "#cbd5e1"
+TEXT_SECTION = "#9db2ce"
+TEXT_MUTED = "#6b7280"
+TEXT_DISABLED_DIM = "#525866"
+
+ACCENT_BLUE = "#1f6aa5"
+ACCENT_BLUE_HOVER = "#144870"
+ACCENT_BLUE_DISABLED = "#263849"
+ACTIVE_RULE_BG = "#1f3a52"
+ACTIVE_RULE_HOVER = "#284b6b"
+ACTIVE_RULE_BORDER = "#3b8ed0"
+
+CANCEL_ACTIVE_BG = "#991b1b"
+CANCEL_ACTIVE_HOVER = "#b91c1c"
+
+STATUS_INFO = "#60a5fa"
+STATUS_OK = "#34d399"
+STATUS_ERR = "#f87171"
+
+MENU_BG = "#2b2d30"
+MENU_FG = "#dce4ee"
+MENU_ACTIVE_BG = "#1f6aa5"
+MENU_SELECT = "#3b8ed0"
 
 selected_source = None
 source_relation_sql = ""
@@ -72,6 +111,100 @@ header_keep_var = None
 header_keep_chk = None
 steps_window_visible = False
 is_busy = False
+
+
+def _set_entry_state(entry, state):
+    if state == "normal":
+        entry.configure(
+            state="normal",
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+    else:
+        entry.configure(
+            state="disabled",
+            fg_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+            text_color=TEXT_MUTED,
+        )
+
+
+def _set_upload_and_cancel_busy(busy):
+    if busy:
+        upload_btn.configure(
+            state="disabled",
+            fg_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+        )
+        cancel_btn.configure(
+            state="normal",
+            fg_color=CANCEL_ACTIVE_BG,
+            hover_color=CANCEL_ACTIVE_HOVER,
+            border_color="#dc2626",
+            text_color="#ffffff",
+        )
+    else:
+        upload_btn.configure(
+            state="normal",
+            fg_color=BG_BUTTON,
+            border_color=BORDER_INPUT,
+        )
+        cancel_btn.configure(
+            state="disabled",
+            fg_color=BG_DISABLED,
+            hover_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+            text_color=TEXT_MUTED,
+        )
+
+
+def _create_dark_menu(master):
+    return tk.Menu(
+        master,
+        tearoff=0,
+        bg=MENU_BG,
+        fg=MENU_FG,
+        activebackground=MENU_ACTIVE_BG,
+        activeforeground="#ffffff",
+        selectcolor=MENU_SELECT,
+        borderwidth=1,
+        relief="flat",
+        font=("Segoe UI", 9),
+    )
+
+
+def _open_button_menu(button, menu):
+    if button.cget("state") == "disabled":
+        return
+    try:
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+    finally:
+        menu.grab_release()
+
+
+def _create_option_menu(master, variable, values, width, command=None):
+    return ctk.CTkOptionMenu(
+        master,
+        variable=variable,
+        values=values,
+        width=width,
+        height=26,
+        corner_radius=6,
+        fg_color=BG_INPUT,
+        button_color=BG_BUTTON,
+        button_hover_color=BG_BUTTON_HOVER,
+        dropdown_fg_color=MENU_BG,
+        dropdown_hover_color=ACCENT_BLUE,
+        dropdown_text_color=TEXT_PRIMARY,
+        text_color=TEXT_PRIMARY,
+        text_color_disabled=TEXT_MUTED,
+        font=("Segoe UI", 11),
+        dropdown_font=("Segoe UI", 11),
+        dynamic_resizing=False,
+        state="disabled",
+        command=command,
+    )
 
 
 def load_source(source_path):
@@ -93,9 +226,8 @@ def load_source(source_path):
 
     is_busy = True
     set_controls_state("disabled")
-    upload_btn.config(state="disabled")
-    cancel_btn.config(state="normal")
-    status_label.config(text="Inspecting source schema, stats, and row count...", fg="#1f6aa5")
+    _set_upload_and_cancel_busy(True)
+    status_label.configure(text="Inspecting source schema, stats, and row count...", text_color=STATUS_INFO)
 
     threading.Thread(
         target=cleaning_workers.load_source_worker,
@@ -129,7 +261,10 @@ def _on_load_done(
     raw_total_nulls = total_nulls
 
     display_name = os.path.basename(os.path.normpath(source_path))
-    file_label.config(text=f"{display_name}  ({total_source_rows:,} total rows, {len(col_specs)} cols)", fg="#111111")
+    file_label.configure(
+        text=f"{display_name}  ({total_source_rows:,} total rows, {len(col_specs)} cols)",
+        text_color=TEXT_PRIMARY,
+    )
 
     display_info_map = {}
     for col_name in sample_table.column_names:
@@ -151,22 +286,21 @@ def _on_load_done(
     render_preview(sample_table, col_preview_stats)
     refresh_steps_window()
 
-    preview_info_label.config(
+    preview_info_label.configure(
         text=(
             f"Showing first {PREVIEW_ROW_LIMIT} rows   |   "
             f"Full Dataset — Before: {total_source_rows:,} rows  |  "
             f"After: — (click 'Preview Changes')  |  "
             f"NULL cells: {raw_total_nulls:,}"
         ),
-        fg="#111111",
+        text_color=TEXT_PRIMARY,
     )
 
     set_controls_state("normal")
-    upload_btn.config(state="normal")
-    cancel_btn.config(state="disabled")
-    status_label.config(
+    _set_upload_and_cancel_busy(False)
+    status_label.configure(
         text=f"Loaded in {format_duration(elapsed)}.",
-        fg="#555555",
+        text_color=TEXT_SECONDARY,
     )
 
 
@@ -196,18 +330,18 @@ def upload_file():
 
 def on_export_limit_mode_changed(event=None):
     if is_busy or not selected_source:
-        export_limit_val_entry.config(state="disabled")
+        _set_entry_state(export_limit_val_entry, "disabled")
         refresh_steps_window()
         return
     mode = export_limit_mode_var.get()
     if mode == "All Rows":
-        export_limit_val_entry.config(state="disabled")
+        _set_entry_state(export_limit_val_entry, "disabled")
     elif mode == "First X Rows":
-        export_limit_val_entry.config(state="normal")
+        _set_entry_state(export_limit_val_entry, "normal")
         if not export_limit_val_var.get().strip():
             export_limit_val_var.set("1000")
     else:
-        export_limit_val_entry.config(state="normal")
+        _set_entry_state(export_limit_val_entry, "normal")
         if not export_limit_val_var.get().strip():
             export_limit_val_var.set("10")
     refresh_steps_window()
@@ -247,33 +381,52 @@ def parse_export_limit():
 def set_controls_state(state):
     has_source = bool(selected_source)
     effective = state if has_source else "disabled"
-    preview_btn.config(state=effective)
-    export_btn.config(state=effective)
-    null_values_entry.config(state=effective)
-    case_insensitive_chk.config(state=effective)
-    show_unique_chk.config(state=effective)
-    row_dedup_chk.config(state=effective)
-    first_by_cb.config(state="readonly" if effective == "normal" else "disabled")
-    dedup_mode_cb.config(state="readonly" if effective == "normal" else "disabled")
-    out_format_cb.config(state="readonly" if effective == "normal" else "disabled")
-    export_limit_mode_cb.config(state="readonly" if effective == "normal" else "disabled")
+
+    if effective == "normal":
+        preview_btn.configure(state="normal", fg_color=BG_BUTTON, border_color=BORDER_INPUT)
+        export_btn.configure(state="normal", fg_color=ACCENT_BLUE)
+    else:
+        preview_btn.configure(state="disabled", fg_color=BG_DISABLED, border_color=BORDER_DISABLED)
+        export_btn.configure(state="disabled", fg_color=ACCENT_BLUE_DISABLED)
+
+    _set_entry_state(null_values_entry, effective)
+    case_insensitive_chk.configure(state=effective)
+    show_unique_chk.configure(state=effective)
+    row_dedup_chk.configure(state=effective)
+    first_by_cb.configure(state=effective)
+    dedup_mode_cb.configure(state=effective)
+    out_format_cb.configure(state=effective)
+    export_limit_mode_cb.configure(state=effective)
 
     if effective == "normal" and export_limit_mode_var.get() != "All Rows":
-        export_limit_val_entry.config(state="normal")
+        _set_entry_state(export_limit_val_entry, "normal")
     else:
-        export_limit_val_entry.config(state="disabled")
+        _set_entry_state(export_limit_val_entry, "disabled")
 
     if header_keep_chk is not None:
-        header_keep_chk.config(state=effective)
+        header_keep_chk.configure(state=effective)
     if header_rules_mb is not None:
-        header_rules_mb.config(state=effective)
+        header_rules_mb.configure(
+            state=effective,
+            fg_color=BG_BUTTON if effective == "normal" else BG_DISABLED,
+            border_color=BORDER_INPUT if effective == "normal" else BORDER_DISABLED,
+        )
 
     for row in row_widget_refs:
-        row["keep_chk"].config(state=effective)
+        row["keep_chk"].configure(state=effective)
         row_effective = effective if row["keep_var"].get() else "disabled"
-        row["rules_mb"].config(state=row_effective)
-        row["find_entry"].config(state=row_effective)
-        row["replace_entry"].config(state=row_effective)
+        _set_entry_state(row["find_entry"], row_effective)
+        _set_entry_state(row["replace_entry"], row_effective)
+        if row_effective == "normal":
+            row["rules_mb"].configure(state="normal")
+            _update_row_rules_button(row)
+        else:
+            row["rules_mb"].configure(
+                state="disabled",
+                fg_color=BG_DISABLED,
+                border_color=BORDER_DISABLED,
+                text_color=TEXT_DISABLED_DIM,
+            )
 
 
 def _update_row_rules_button(row):
@@ -282,33 +435,64 @@ def _update_row_rules_button(row):
 
     count = len(active_labels)
     if count == 0:
-        row["rules_mb"].config(text="None ▾", fg="#666666")
+        label_text = "None ▾"
     elif count == 1:
-        row["rules_mb"].config(text=f"{active_labels[0]} ▾", fg="#111111")
+        label_text = f"{active_labels[0]} ▾"
     elif count <= 4:
-        row["rules_mb"].config(text=f"{', '.join(active_short)} ▾", fg="#111111")
+        label_text = f"{', '.join(active_short)} ▾"
     else:
-        row["rules_mb"].config(text=f"{count} Rules ▾", fg="#111111")
+        label_text = f"{count} Rules ▾"
+
+    if not row["keep_var"].get():
+        row["rules_mb"].configure(
+            text=label_text,
+            fg_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+            text_color=TEXT_DISABLED_DIM,
+        )
+    elif count == 0:
+        row["rules_mb"].configure(
+            text=label_text,
+            fg_color=BG_INPUT,
+            hover_color=BG_INPUT_HOVER,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_SECONDARY,
+        )
+    else:
+        row["rules_mb"].configure(
+            text=label_text,
+            fg_color=ACTIVE_RULE_BG,
+            hover_color=ACTIVE_RULE_HOVER,
+            border_color=ACTIVE_RULE_BORDER,
+            text_color=TEXT_PRIMARY,
+        )
 
 
 def _apply_row_keep_visual_state(row):
     is_kept = row["keep_var"].get()
     if is_kept:
-        row["col_label"].config(fg="#111111")
-        row["type_label"].config(fg="#555555")
-        row["info_label"].config(fg="#333333" if is_numeric_category(row["category"]) else "#555555")
+        row["col_label"].configure(text_color=TEXT_PRIMARY)
+        row["type_label"].configure(text_color=TEXT_SECONDARY)
+        row["info_label"].configure(
+            text_color=TEXT_NUMERIC if is_numeric_category(row["category"]) else TEXT_SECONDARY
+        )
         if not is_busy and selected_source:
-            row["rules_mb"].config(state="normal")
-            row["find_entry"].config(state="normal")
-            row["replace_entry"].config(state="normal")
+            row["rules_mb"].configure(state="normal")
+            _set_entry_state(row["find_entry"], "normal")
+            _set_entry_state(row["replace_entry"], "normal")
         _update_row_rules_button(row)
     else:
-        row["col_label"].config(fg="#999999")
-        row["type_label"].config(fg="#aaaaaa")
-        row["info_label"].config(fg="#aaaaaa")
-        row["rules_mb"].config(state="disabled", fg="#999999")
-        row["find_entry"].config(state="disabled")
-        row["replace_entry"].config(state="disabled")
+        row["col_label"].configure(text_color=TEXT_MUTED)
+        row["type_label"].configure(text_color=TEXT_DISABLED_DIM)
+        row["info_label"].configure(text_color=TEXT_DISABLED_DIM)
+        row["rules_mb"].configure(
+            state="disabled",
+            fg_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+            text_color=TEXT_DISABLED_DIM,
+        )
+        _set_entry_state(row["find_entry"], "disabled")
+        _set_entry_state(row["replace_entry"], "disabled")
 
 
 def sync_date_dedup_options(reset_to_default=False):
@@ -316,7 +500,7 @@ def sync_date_dedup_options(reset_to_default=False):
         r["col"] for r in row_widget_refs if r["keep_var"].get() and r["category"] == "temporal"
     ]
     options = ["By Order"] + kept_date_cols
-    first_by_cb.config(values=options)
+    first_by_cb.configure(values=options)
     current_val = first_by_var.get()
     if reset_to_default or current_val not in options:
         first_by_var.set("By Order")
@@ -409,10 +593,6 @@ def clear_all_column_rules():
     refresh_steps_window()
 
 
-def attach_scroll_tag(widget):
-    widget.bindtags((SCROLL_BIND_TAG,) + widget.bindtags())
-
-
 def build_column_rows(col_specs, display_info_map):
     global header_rules_mb, header_keep_var, header_keep_chk
 
@@ -421,46 +601,65 @@ def build_column_rows(col_specs, display_info_map):
     row_widget_refs.clear()
     header_rule_vars.clear()
 
+    rows_frame.grid_columnconfigure(3, weight=1)
+
     # Row 0: Table Headers
-    header_keep_var = tk.BooleanVar(value=True)
-    header_keep_chk = tk.Checkbutton(
+    header_keep_var = ctk.BooleanVar(value=True)
+    header_keep_chk = ctk.CTkCheckBox(
         rows_frame,
         text="Keep",
         variable=header_keep_var,
-        font=("Segoe UI", 8, "bold"),
+        width=58,
+        height=24,
+        checkbox_width=18,
+        checkbox_height=18,
+        corner_radius=4,
+        border_width=2,
+        font=("Segoe UI", 11, "bold"),
+        text_color=TEXT_PRIMARY,
         command=on_header_keep_toggle,
     )
-    header_keep_chk.grid(row=0, column=0, padx=6, pady=(0, 6))
-    attach_scroll_tag(header_keep_chk)
+    header_keep_chk.grid(row=0, column=0, padx=(6, 4), pady=(2, 6), sticky="w")
 
     text_headers = [
-        (1, "Column", 20),
-        (2, "Type", 18),
-        (3, "Sample Value / Numeric Stats", 40),
-        (5, "Find (comma-sep)", 23),
-        (6, "Replace With (comma-sep)", 23),
+        (1, "Column", 145),
+        (2, "Type", 130),
+        (3, "Sample Value / Numeric Stats", 260),
+        (5, "Find (comma-sep)", 150),
+        (6, "Replace With (comma-sep)", 150),
     ]
     for col_idx, label_text, width in text_headers:
-        lbl = tk.Label(rows_frame, text=label_text, font=("Segoe UI", 8, "bold"), width=width, anchor="w")
-        lbl.grid(row=0, column=col_idx, padx=6, pady=(0, 6), sticky="w")
-        attach_scroll_tag(lbl)
+        lbl = ctk.CTkLabel(
+            rows_frame,
+            text=label_text,
+            font=("Segoe UI", 11, "bold"),
+            text_color=TEXT_PRIMARY,
+            width=width,
+            height=24,
+            anchor="w",
+        )
+        sticky = "ew" if col_idx == 3 else "w"
+        lbl.grid(row=0, column=col_idx, padx=4, pady=(2, 6), sticky=sticky)
 
     # Header-level multi-select dropdown to bulk-toggle cleaning rules across all selected columns
-    header_rules_mb = tk.Menubutton(
+    header_rules_mb = ctk.CTkButton(
         rows_frame,
         text="Cleaning Rules (All) ▾",
-        relief="raised",
-        bd=1,
-        indicatoron=False,
+        width=185,
+        height=26,
+        corner_radius=6,
+        border_width=1,
+        fg_color=BG_BUTTON,
+        hover_color=BG_BUTTON_HOVER,
+        border_color=BORDER_INPUT,
+        text_color=TEXT_PRIMARY,
+        text_color_disabled=TEXT_MUTED,
         anchor="w",
-        padx=8,
-        pady=3,
-        width=28,
-        font=("Segoe UI", 8, "bold"),
+        font=("Segoe UI", 11, "bold"),
     )
-    header_rules_menu = tk.Menu(header_rules_mb, tearoff=0, font=("Segoe UI", 8))
+    header_rules_menu = _create_dark_menu(header_rules_mb)
     for var_key, label_text, _ in RULE_OPTIONS:
-        h_var = tk.BooleanVar(value=False)
+        h_var = ctk.BooleanVar(value=False)
         header_rule_vars[var_key] = h_var
         header_rules_menu.add_checkbutton(
             label=label_text,
@@ -469,9 +668,8 @@ def build_column_rows(col_specs, display_info_map):
         )
     header_rules_menu.add_separator()
     header_rules_menu.add_command(label="Clear all rules", command=clear_all_column_rules)
-    header_rules_mb.config(menu=header_rules_menu)
-    header_rules_mb.grid(row=0, column=4, padx=6, pady=(0, 6), sticky="w")
-    attach_scroll_tag(header_rules_mb)
+    header_rules_mb.configure(command=lambda b=header_rules_mb, m=header_rules_menu: _open_button_menu(b, m))
+    header_rules_mb.grid(row=0, column=4, padx=4, pady=(2, 6), sticky="w")
 
     for idx, spec in enumerate(col_specs, start=1):
         col_name = spec["col"]
@@ -480,58 +678,108 @@ def build_column_rows(col_specs, display_info_map):
         category = spec["category"]
         info_val = display_info_map.get(col_name, "")
 
-        keep_var = tk.BooleanVar(value=True)
-        ws_var = tk.BooleanVar(value=False)
-        lower_var = tk.BooleanVar(value=False)
-        upper_var = tk.BooleanVar(value=False)
-        null_var = tk.BooleanVar(value=False)
-        empty_var = tk.BooleanVar(value=False)
-        drop_null_var = tk.BooleanVar(value=False)
-        dedup_var = tk.BooleanVar(value=False)
-        find_var = tk.StringVar(value="")
-        replace_var = tk.StringVar(value="")
+        keep_var = ctk.BooleanVar(value=True)
+        ws_var = ctk.BooleanVar(value=False)
+        lower_var = ctk.BooleanVar(value=False)
+        upper_var = ctk.BooleanVar(value=False)
+        null_var = ctk.BooleanVar(value=False)
+        empty_var = ctk.BooleanVar(value=False)
+        drop_null_var = ctk.BooleanVar(value=False)
+        dedup_var = ctk.BooleanVar(value=False)
+        find_var = ctk.StringVar(value="")
+        replace_var = ctk.StringVar(value="")
 
         find_var.trace_add("write", lambda *_args: refresh_steps_window())
         replace_var.trace_add("write", lambda *_args: refresh_steps_window())
 
-        keep_chk = tk.Checkbutton(rows_frame, variable=keep_var)
-        col_label = tk.Label(rows_frame, text=col_name, font=("Segoe UI", 9), width=20, anchor="w", fg="#111111")
-        short_dtype = (display_type[:20] + "…") if len(display_type) > 21 else display_type
-        type_label = tk.Label(rows_frame, text=short_dtype, font=("Consolas", 8), width=18, anchor="w", fg="#555555")
+        keep_chk = ctk.CTkCheckBox(
+            rows_frame,
+            text="",
+            variable=keep_var,
+            width=24,
+            height=24,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            border_width=2,
+        )
+        short_col = (col_name[:19] + "…") if len(col_name) > 20 else col_name
+        col_label = ctk.CTkLabel(
+            rows_frame,
+            text=short_col,
+            font=("Segoe UI", 12),
+            width=145,
+            height=24,
+            anchor="w",
+            text_color=TEXT_PRIMARY,
+        )
+        short_dtype = (display_type[:18] + "…") if len(display_type) > 19 else display_type
+        type_label = ctk.CTkLabel(
+            rows_frame,
+            text=short_dtype,
+            font=("Consolas", 11),
+            width=130,
+            height=24,
+            anchor="w",
+            text_color=TEXT_SECONDARY,
+        )
 
         if is_numeric_category(category):
             display_text = info_val
         else:
             display_text = (info_val[:38] + "…") if len(info_val) > 39 else info_val
 
-        info_label = tk.Label(
+        info_label = ctk.CTkLabel(
             rows_frame,
             text=display_text,
-            font=("Consolas", 8),
-            width=40,
+            font=("Consolas", 11),
+            width=260,
+            height=24,
             anchor="w",
-            fg="#333333" if is_numeric_category(category) else "#555555",
+            text_color=TEXT_NUMERIC if is_numeric_category(category) else TEXT_SECONDARY,
         )
 
-        rules_mb = tk.Menubutton(
+        rules_mb = ctk.CTkButton(
             rows_frame,
             text="None ▾",
-            relief="groove",
-            bd=1,
-            indicatoron=False,
+            width=185,
+            height=24,
+            corner_radius=6,
+            border_width=1,
+            fg_color=BG_INPUT,
+            hover_color=BG_INPUT_HOVER,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_SECONDARY,
+            text_color_disabled=TEXT_DISABLED_DIM,
             anchor="w",
-            padx=8,
-            pady=3,
-            width=28,
-            font=("Segoe UI", 8),
-            fg="#666666",
-            bg="#ffffff",
+            font=("Segoe UI", 11),
         )
-        rules_menu = tk.Menu(rules_mb, tearoff=0, font=("Segoe UI", 8))
+        rules_menu = _create_dark_menu(rules_mb)
 
-        # 50% larger input boxes (23 chars vs previous 15 chars)
-        find_entry = tk.Entry(rows_frame, textvariable=find_var, font=("Consolas", 8), width=23)
-        replace_entry = tk.Entry(rows_frame, textvariable=replace_var, font=("Consolas", 8), width=23)
+        find_entry = ctk.CTkEntry(
+            rows_frame,
+            textvariable=find_var,
+            font=("Consolas", 11),
+            width=150,
+            height=24,
+            corner_radius=5,
+            border_width=1,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+        replace_entry = ctk.CTkEntry(
+            rows_frame,
+            textvariable=replace_var,
+            font=("Consolas", 11),
+            width=150,
+            height=24,
+            corner_radius=5,
+            border_width=1,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
 
         row_item = {
             "col": col_name,
@@ -557,7 +805,7 @@ def build_column_rows(col_specs, display_info_map):
             "replace_entry": replace_entry,
         }
 
-        keep_chk.config(command=lambda r=row_item: on_row_keep_changed(r))
+        keep_chk.configure(command=lambda r=row_item: on_row_keep_changed(r))
 
         for var_key, label_text, _ in RULE_OPTIONS:
             rules_menu.add_checkbutton(
@@ -567,24 +815,21 @@ def build_column_rows(col_specs, display_info_map):
             )
         rules_menu.add_separator()
         rules_menu.add_command(label="Clear all", command=lambda r=row_item: clear_row_rules(r))
-        rules_mb.config(menu=rules_menu)
+        rules_mb.configure(command=lambda b=rules_mb, m=rules_menu: _open_button_menu(b, m))
 
-        for w in (keep_chk, col_label, type_label, info_label, rules_mb, find_entry, replace_entry):
-            attach_scroll_tag(w)
-
-        keep_chk.grid(row=idx, column=0, padx=6, pady=2)
-        col_label.grid(row=idx, column=1, padx=6, pady=2, sticky="w")
-        type_label.grid(row=idx, column=2, padx=6, pady=2, sticky="w")
-        info_label.grid(row=idx, column=3, padx=6, pady=2, sticky="w")
-        rules_mb.grid(row=idx, column=4, padx=6, pady=2, sticky="w")
-        find_entry.grid(row=idx, column=5, padx=6, pady=2, sticky="w")
-        replace_entry.grid(row=idx, column=6, padx=6, pady=2, sticky="w")
+        keep_chk.grid(row=idx, column=0, padx=(6, 4), pady=2, sticky="w")
+        col_label.grid(row=idx, column=1, padx=4, pady=2, sticky="w")
+        type_label.grid(row=idx, column=2, padx=4, pady=2, sticky="w")
+        info_label.grid(row=idx, column=3, padx=4, pady=2, sticky="ew")
+        rules_mb.grid(row=idx, column=4, padx=4, pady=2, sticky="w")
+        find_entry.grid(row=idx, column=5, padx=4, pady=2, sticky="w")
+        replace_entry.grid(row=idx, column=6, padx=4, pady=2, sticky="w")
 
         row_widget_refs.append(row_item)
 
     rows_frame.update_idletasks()
-    canvas.configure(scrollregion=canvas.bbox("all"))
-    canvas.yview_moveto(0)
+    rows_frame._parent_canvas.configure(scrollregion=rows_frame._parent_canvas.bbox("all"))
+    rows_frame._parent_canvas.yview_moveto(0)
 
 
 def refresh_steps_window():
@@ -601,21 +846,21 @@ def refresh_steps_window():
         output_format=out_format_var.get(),
     )
     if count > 0:
-        steps_toggle_btn.config(text=f"Cleaning Steps ({count})")
+        steps_toggle_btn.configure(text=f"Cleaning Steps ({count})")
     else:
-        steps_toggle_btn.config(text="Cleaning Steps")
+        steps_toggle_btn.configure(text="Cleaning Steps")
 
     if not steps_window.winfo_exists():
         return
 
-    steps_text.config(state="normal")
+    steps_text.configure(state="normal")
     steps_text.delete("1.0", "end")
     if not steps:
         steps_text.insert("end", "Open a Parquet or CSV file to view the ordered cleaning steps.")
     else:
         for idx, desc in enumerate(steps, start=1):
             steps_text.insert("end", f"{idx}. {desc}\n")
-    steps_text.config(state="disabled")
+    steps_text.configure(state="disabled")
 
 
 def toggle_steps_window():
@@ -626,8 +871,14 @@ def toggle_steps_window():
         refresh_steps_window()
         steps_window.deiconify()
         steps_window.lift()
+        steps_window.focus()
         steps_window_visible = True
-        steps_toggle_btn.config(relief="sunken")
+        steps_toggle_btn.configure(
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            border_color=ACTIVE_RULE_BORDER,
+            text_color="#ffffff",
+        )
 
 
 def hide_steps_window():
@@ -635,7 +886,12 @@ def hide_steps_window():
     if steps_window.winfo_exists():
         steps_window.withdraw()
     steps_window_visible = False
-    steps_toggle_btn.config(relief="raised")
+    steps_toggle_btn.configure(
+        fg_color=BG_BUTTON,
+        hover_color=BG_BUTTON_HOVER,
+        border_color=BORDER_INPUT,
+        text_color=TEXT_PRIMARY,
+    )
 
 
 def run_preview():
@@ -655,9 +911,8 @@ def run_preview():
 
     is_busy = True
     set_controls_state("disabled")
-    upload_btn.config(state="disabled")
-    cancel_btn.config(state="normal")
-    status_label.config(text="Calculating full dataset stats and generating 500-row preview...", fg="#1f6aa5")
+    _set_upload_and_cancel_busy(True)
+    status_label.configure(text="Calculating full dataset stats and generating 500-row preview...", text_color=STATUS_INFO)
 
     threading.Thread(
         target=cleaning_workers.preview_worker,
@@ -676,25 +931,24 @@ def _on_preview_done(clean_table, col_preview_stats, after_rows, null_total, ela
     global is_busy
     is_busy = False
     set_controls_state("normal")
-    upload_btn.config(state="normal")
-    cancel_btn.config(state="disabled")
+    _set_upload_and_cancel_busy(False)
 
     render_preview(clean_table, col_preview_stats)
 
     removed_total = max(0, total_source_rows - after_rows)
-    preview_info_label.config(
+    preview_info_label.configure(
         text=(
             f"Showing first {PREVIEW_ROW_LIMIT} rows   |   "
             f"Full Dataset — Before: {total_source_rows:,} rows  |  "
             f"After: {after_rows:,} rows ({removed_total:,} removed)  |  "
             f"NULL cells: {null_total:,}"
         ),
-        fg="#111111",
+        text_color=TEXT_PRIMARY,
     )
 
-    status_label.config(
+    status_label.configure(
         text=f"Completed in {format_duration(elapsed)}.",
-        fg="#27ae60",
+        text_color=STATUS_OK,
     )
 
 
@@ -747,9 +1001,8 @@ def start_clean_and_export():
 
     is_busy = True
     set_controls_state("disabled")
-    upload_btn.config(state="disabled")
-    cancel_btn.config(state="normal")
-    status_label.config(text=f"Streaming cleaned data to {os.path.basename(out_path)}...", fg="#1f6aa5")
+    _set_upload_and_cancel_busy(True)
+    status_label.configure(text=f"Streaming cleaned data to {os.path.basename(out_path)}...", text_color=STATUS_INFO)
 
     threading.Thread(
         target=cleaning_workers.export_worker,
@@ -771,25 +1024,24 @@ def _on_export_done(out_path, written_rows, written_nulls, elapsed):
     global is_busy
     is_busy = False
     set_controls_state("normal")
-    upload_btn.config(state="normal")
-    cancel_btn.config(state="disabled")
+    _set_upload_and_cancel_busy(False)
 
     removed_rows = max(0, total_source_rows - written_rows)
     size_mb = os.path.getsize(out_path) / (1024 * 1024)
 
-    preview_info_label.config(
+    preview_info_label.configure(
         text=(
             f"Showing first {PREVIEW_ROW_LIMIT} rows   |   "
             f"Full Dataset — Before: {total_source_rows:,} rows  |  "
             f"After: {written_rows:,} rows ({removed_rows:,} removed)  |  "
             f"NULL cells: {written_nulls:,}"
         ),
-        fg="#111111",
+        text_color=TEXT_PRIMARY,
     )
 
-    status_label.config(
+    status_label.configure(
         text=f"Saved {os.path.basename(out_path)} ({size_mb:.2f} MB) in {format_duration(elapsed)}.",
-        fg="#27ae60",
+        text_color=STATUS_OK,
     )
 
 
@@ -797,19 +1049,24 @@ def _on_worker_error(err_msg):
     global is_busy
     is_busy = False
     set_controls_state("normal")
-    upload_btn.config(state="normal")
-    cancel_btn.config(state="disabled")
+    _set_upload_and_cancel_busy(False)
     if "interrupt" in err_msg.lower():
-        status_label.config(text="Operation cancelled.", fg="#c0392b")
+        status_label.configure(text="Operation cancelled.", text_color=STATUS_ERR)
     else:
-        status_label.config(text=f"Error: {err_msg}", fg="#c0392b")
+        status_label.configure(text=f"Error: {err_msg}", text_color=STATUS_ERR)
         messagebox.showerror("Cleaning Error", err_msg)
 
 
 def request_cancel():
     cleaning_workers.interrupt_active_operation()
-    cancel_btn.config(state="disabled")
-    status_label.config(text="Cancelling DuckDB operation...", fg="#c0392b")
+    cancel_btn.configure(
+        state="disabled",
+        fg_color=BG_DISABLED,
+        hover_color=BG_DISABLED,
+        border_color=BORDER_DISABLED,
+        text_color=TEXT_MUTED,
+    )
+    status_label.configure(text="Cancelling DuckDB operation...", text_color=STATUS_ERR)
 
 
 def on_window_close():
@@ -856,12 +1113,62 @@ def render_preview(arrow_table, col_preview_stats):
     )
 
 
-# --- Desktop Window ---
-root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
+# --- CustomTkinter Dark Mode Setup & Desktop Window ---
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+if HAS_DND:
+    class _CTkDnD(ctk.CTk, TkinterDnD.DnDWrapper):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.TkdndVersion = TkinterDnD.require(self)
+
+    root = _CTkDnD()
+else:
+    root = ctk.CTk()
+
 root.title("Data Cleaning Tool")
 root.geometry("1460x780")
 root.minsize(1240, 600)
+root.configure(fg_color=BG_WINDOW)
 root.protocol("WM_DELETE_WINDOW", on_window_close)
+
+# Dark TTK Styling for Treeview and PanedWindow
+ttk_style = ttk.Style(root)
+ttk_style.theme_use("clam")
+
+tree_font = tkfont.Font(family="Segoe UI", size=9)
+tree_row_height = max(24, tree_font.metrics("linespace") + 8)
+ttk_style.configure(
+    "Dark.Treeview",
+    background=BG_SURFACE,
+    fieldbackground=BG_SURFACE,
+    foreground=TEXT_PRIMARY,
+    bordercolor=BG_SURFACE,
+    lightcolor=BG_SURFACE,
+    darkcolor=BG_SURFACE,
+    borderwidth=0,
+    relief="flat",
+    rowheight=tree_row_height,
+    font=tree_font,
+)
+ttk_style.map(
+    "Dark.Treeview",
+    background=[("selected", ACCENT_BLUE)],
+    foreground=[("selected", "#ffffff")],
+)
+ttk_style.configure("Dark.TPanedwindow", background=BG_WINDOW)
+ttk_style.configure(
+    "Sash",
+    background=BORDER_SUBTLE,
+    bordercolor=BG_WINDOW,
+    lightcolor=BORDER_SUBTLE,
+    darkcolor=BORDER_SUBTLE,
+    sashthickness=6,
+    sashpad=1,
+    sashrelief="flat",
+    gripcount=0,
+)
 
 preview_header_bold_font = tkfont.Font(family="Segoe UI", size=8, weight="bold")
 preview_stat_font = tkfont.Font(family="Segoe UI", size=8, weight="normal")
@@ -872,191 +1179,295 @@ if HAS_DND:
     root.dnd_bind("<<Drop>>", on_drop)
 
 # Hidden Toggleable Window for Step-by-Step Cleaning Order
-steps_window = tk.Toplevel(root)
+steps_window = ctk.CTkToplevel(root)
 steps_window.title("Cleaning Steps (Execution Order)")
 steps_window.geometry("560x380")
 steps_window.minsize(420, 260)
+steps_window.configure(fg_color=BG_WINDOW)
 steps_window.protocol("WM_DELETE_WINDOW", hide_steps_window)
 steps_window.withdraw()
 
-tk.Label(
+ctk.CTkLabel(
     steps_window,
     text="Active Cleaning Pipeline (Exact Execution Order):",
-    font=("Segoe UI", 9, "bold"),
+    font=("Segoe UI", 12, "bold"),
+    text_color=TEXT_PRIMARY,
     anchor="w",
 ).pack(fill="x", padx=12, pady=(10, 6))
 
-steps_text_frame = tk.Frame(steps_window)
-steps_text_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
-
-steps_text = tk.Text(
-    steps_text_frame,
-    font=("Consolas", 9),
+steps_text = ctk.CTkTextbox(
+    steps_window,
+    font=("Consolas", 12),
     wrap="word",
-    bg="#fafafa",
-    fg="#111111",
-    padx=8,
-    pady=8,
+    fg_color=BG_SURFACE,
+    border_width=1,
+    border_color=BORDER_SUBTLE,
+    text_color=TEXT_PRIMARY,
+    corner_radius=6,
     state="disabled",
 )
-steps_scroll = ttk.Scrollbar(steps_text_frame, orient="vertical", command=steps_text.yview)
-steps_text.configure(yscrollcommand=steps_scroll.set)
-steps_text.pack(side="left", fill="both", expand=True)
-steps_scroll.pack(side="right", fill="y")
+steps_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
 # Top Bar: File Loader + Export Controls
-top_frame = tk.Frame(root)
+top_frame = ctk.CTkFrame(root, fg_color="transparent")
 top_frame.pack(fill="x", padx=16, pady=(12, 8))
 
-upload_btn = tk.Button(top_frame, text="Open File", font=("Segoe UI", 10, "bold"), width=11, command=upload_file)
+upload_btn = ctk.CTkButton(
+    top_frame,
+    text="Open File",
+    font=("Segoe UI", 12, "bold"),
+    width=92,
+    height=30,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_BUTTON,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_INPUT,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    command=upload_file,
+)
 upload_btn.pack(side="left")
+
+export_btn = ctk.CTkButton(
+    top_frame,
+    text="Clean & Export...",
+    font=("Segoe UI", 12, "bold"),
+    fg_color=ACCENT_BLUE_DISABLED,
+    hover_color=ACCENT_BLUE_HOVER,
+    text_color="#ffffff",
+    text_color_disabled="#8a96a3",
+    width=130,
+    height=30,
+    corner_radius=6,
+    state="disabled",
+    command=start_clean_and_export,
+)
+export_btn.pack(side="right")
+
+out_format_var = ctk.StringVar(value="Parquet")
+out_format_cb = _create_option_menu(
+    top_frame,
+    variable=out_format_var,
+    values=OUTPUT_FORMATS,
+    width=84,
+)
+out_format_cb.pack(side="right", padx=(4, 8))
+ctk.CTkLabel(
+    top_frame, text="Output:", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY
+).pack(side="right")
+
+export_limit_val_var = ctk.StringVar(value="")
+export_limit_val_entry = ctk.CTkEntry(
+    top_frame,
+    textvariable=export_limit_val_var,
+    font=("Consolas", 12),
+    width=64,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_MUTED,
+    state="disabled",
+)
+export_limit_val_entry.pack(side="right", padx=(4, 8))
+
+export_limit_mode_var = ctk.StringVar(value="All Rows")
+export_limit_mode_cb = _create_option_menu(
+    top_frame,
+    variable=export_limit_mode_var,
+    values=EXPORT_LIMIT_MODES,
+    width=142,
+    command=on_export_limit_mode_changed,
+)
+export_limit_mode_cb.pack(side="right", padx=(4, 0))
+ctk.CTkLabel(
+    top_frame, text="Export:", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY
+).pack(side="right")
+
+preview_btn = ctk.CTkButton(
+    top_frame,
+    text="Preview Changes",
+    font=("Segoe UI", 12, "bold"),
+    width=124,
+    height=30,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
+    command=run_preview,
+)
+preview_btn.pack(side="right", padx=(0, 8))
+
+steps_toggle_btn = ctk.CTkButton(
+    top_frame,
+    text="Cleaning Steps",
+    font=("Segoe UI", 12),
+    width=130,
+    height=30,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_BUTTON,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_INPUT,
+    text_color=TEXT_PRIMARY,
+    command=toggle_steps_window,
+)
+steps_toggle_btn.pack(side="right", padx=(0, 6))
+
+cancel_btn = ctk.CTkButton(
+    top_frame,
+    text="Cancel",
+    font=("Segoe UI", 12),
+    width=66,
+    height=30,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_DISABLED,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_MUTED,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
+    command=request_cancel,
+)
+cancel_btn.pack(side="right", padx=(0, 6))
 
 hint_text = (
     "Drag & drop or open a .parquet or .csv file"
     if HAS_DND
     else "Open a .parquet or .csv file"
 )
-file_label = tk.Label(top_frame, text=hint_text, font=("Segoe UI", 10), fg="#555555")
-file_label.pack(side="left", padx=12)
-
-export_btn = tk.Button(
+file_label = ctk.CTkLabel(
     top_frame,
-    text="Clean & Export...",
-    font=("Segoe UI", 10, "bold"),
-    bg="#1f6aa5",
-    fg="white",
-    width=16,
-    state="disabled",
-    command=start_clean_and_export,
+    text=hint_text,
+    font=("Segoe UI", 12),
+    text_color=TEXT_SECONDARY,
+    anchor="w",
 )
-export_btn.pack(side="right")
-
-out_format_var = tk.StringVar(value="Parquet")
-out_format_cb = ttk.Combobox(
-    top_frame,
-    textvariable=out_format_var,
-    values=OUTPUT_FORMATS,
-    state="disabled",
-    font=("Segoe UI", 9),
-    width=9,
-)
-out_format_cb.pack(side="right", padx=(4, 8))
-tk.Label(top_frame, text="Output:", font=("Segoe UI", 9, "bold")).pack(side="right")
-
-export_limit_val_var = tk.StringVar(value="")
-export_limit_val_entry = tk.Entry(
-    top_frame,
-    textvariable=export_limit_val_var,
-    font=("Consolas", 9),
-    width=8,
-    state="disabled",
-)
-export_limit_val_entry.pack(side="right", padx=(4, 10))
-
-export_limit_mode_var = tk.StringVar(value="All Rows")
-export_limit_mode_cb = ttk.Combobox(
-    top_frame,
-    textvariable=export_limit_mode_var,
-    values=EXPORT_LIMIT_MODES,
-    state="disabled",
-    font=("Segoe UI", 9),
-    width=17,
-)
-export_limit_mode_cb.bind("<<ComboboxSelected>>", on_export_limit_mode_changed)
-export_limit_mode_cb.pack(side="right", padx=(4, 0))
-tk.Label(top_frame, text="Export:", font=("Segoe UI", 9, "bold")).pack(side="right")
-
-preview_btn = tk.Button(
-    top_frame,
-    text="Preview Changes",
-    font=("Segoe UI", 9, "bold"),
-    width=15,
-    state="disabled",
-    command=run_preview,
-)
-preview_btn.pack(side="right", padx=(0, 12))
-
-steps_toggle_btn = tk.Button(
-    top_frame,
-    text="Cleaning Steps",
-    font=("Segoe UI", 9),
-    width=16,
-    command=toggle_steps_window,
-)
-steps_toggle_btn.pack(side="right", padx=(0, 8))
-
-cancel_btn = tk.Button(
-    top_frame,
-    text="Cancel",
-    font=("Segoe UI", 9),
-    width=8,
-    state="disabled",
-    command=request_cancel,
-)
-cancel_btn.pack(side="right", padx=(0, 6))
+file_label.pack(side="left", padx=10, fill="x", expand=True)
 
 # Global Rules Bar (Null tokens + Preview Stats + Deduplication)
-rules_bar = tk.LabelFrame(root, text="Global Rules", font=("Segoe UI", 9, "bold"), padx=10, pady=6)
+rules_bar = ctk.CTkFrame(
+    root,
+    fg_color=BG_CARD,
+    border_width=1,
+    border_color=BORDER_SUBTLE,
+    corner_radius=8,
+)
 rules_bar.pack(fill="x", padx=16, pady=(0, 6))
 
-row1 = tk.Frame(rules_bar)
-row1.pack(fill="x", pady=(0, 4))
+ctk.CTkLabel(
+    rules_bar,
+    text="Global Rules",
+    font=("Segoe UI", 12, "bold"),
+    text_color=TEXT_SECTION,
+    height=18,
+    anchor="w",
+).pack(fill="x", padx=12, pady=(6, 4))
 
-tk.Label(row1, text="Null Values -> NULL:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
-null_values_var = tk.StringVar(value=DEFAULT_NULL_VALUES_TEXT)
-null_values_entry = tk.Entry(row1, textvariable=null_values_var, font=("Consolas", 9), width=42, state="disabled")
-null_values_entry.pack(side="left", padx=(0, 8))
+row1 = ctk.CTkFrame(rules_bar, fg_color="transparent")
+row1.pack(fill="x", padx=12, pady=(0, 5))
 
-case_insensitive_var = tk.BooleanVar(value=False)
-case_insensitive_chk = tk.Checkbutton(
-    row1, text="Case-insensitive", variable=case_insensitive_var, font=("Segoe UI", 8), state="disabled"
+ctk.CTkLabel(
+    row1, text="Null Values -> NULL:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY
+).pack(side="left", padx=(0, 6))
+null_values_var = ctk.StringVar(value=DEFAULT_NULL_VALUES_TEXT)
+null_values_entry = ctk.CTkEntry(
+    row1,
+    textvariable=null_values_var,
+    font=("Consolas", 12),
+    width=300,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_MUTED,
+    state="disabled",
+)
+null_values_entry.pack(side="left", padx=(0, 10))
+
+case_insensitive_var = ctk.BooleanVar(value=False)
+case_insensitive_chk = ctk.CTkCheckBox(
+    row1,
+    text="Case-insensitive",
+    variable=case_insensitive_var,
+    font=("Segoe UI", 11),
+    height=24,
+    checkbox_width=18,
+    checkbox_height=18,
+    corner_radius=4,
+    border_width=2,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
 )
 case_insensitive_chk.pack(side="left", padx=(0, 18))
 
-show_unique_var = tk.BooleanVar(value=False)
-show_unique_chk = tk.Checkbutton(
+show_unique_var = ctk.BooleanVar(value=False)
+show_unique_chk = ctk.CTkCheckBox(
     row1,
     text="Show unique values per column in preview",
     variable=show_unique_var,
-    font=("Segoe UI", 8, "bold"),
+    font=("Segoe UI", 11, "bold"),
+    height=24,
+    checkbox_width=18,
+    checkbox_height=18,
+    corner_radius=4,
+    border_width=2,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
     state="disabled",
 )
 show_unique_chk.pack(side="left")
 
-row2 = tk.Frame(rules_bar)
-row2.pack(fill="x")
+row2 = ctk.CTkFrame(rules_bar, fg_color="transparent")
+row2.pack(fill="x", padx=12, pady=(0, 8))
 
-row_dedup_var = tk.BooleanVar(value=False)
-row_dedup_chk = tk.Checkbutton(
+row_dedup_var = ctk.BooleanVar(value=False)
+row_dedup_chk = ctk.CTkCheckBox(
     row2,
     text="Remove duplicate rows",
     variable=row_dedup_var,
-    font=("Segoe UI", 8, "bold"),
+    font=("Segoe UI", 11, "bold"),
+    height=24,
+    checkbox_width=18,
+    checkbox_height=18,
+    corner_radius=4,
+    border_width=2,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
     state="disabled",
 )
 row_dedup_chk.pack(side="left", padx=(0, 16))
 
-tk.Label(row2, text="Deduplicate keeping first by:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
-first_by_var = tk.StringVar(value="By Order")
-first_by_cb = ttk.Combobox(
+ctk.CTkLabel(
+    row2, text="Deduplicate keeping first by:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY
+).pack(side="left", padx=(0, 6))
+first_by_var = ctk.StringVar(value="By Order")
+first_by_cb = _create_option_menu(
     row2,
-    textvariable=first_by_var,
+    variable=first_by_var,
     values=["By Order"],
-    state="disabled",
-    font=("Segoe UI", 8),
-    width=24,
+    width=185,
 )
 first_by_cb.pack(side="left", padx=(0, 16))
 
-tk.Label(row2, text="Column dedup mode:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
-dedup_mode_var = tk.StringVar(value="Composite Key")
-dedup_mode_cb = ttk.Combobox(
+ctk.CTkLabel(
+    row2, text="Column dedup mode:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY
+).pack(side="left", padx=(0, 6))
+dedup_mode_var = ctk.StringVar(value="Composite Key")
+dedup_mode_cb = _create_option_menu(
     row2,
-    textvariable=dedup_mode_var,
+    variable=dedup_mode_var,
     values=DEDUP_MODES,
-    state="disabled",
-    font=("Segoe UI", 8),
-    width=24,
+    width=190,
 )
 dedup_mode_cb.pack(side="left")
 
@@ -1073,66 +1484,93 @@ for _tracked_var in (
     _tracked_var.trace_add("write", lambda *_args: refresh_steps_window())
 
 # Split Pane: Column Rules Table (top) + Single Preview Output (bottom)
-main_paned = ttk.PanedWindow(root, orient="vertical")
+main_paned = ttk.PanedWindow(root, orient="vertical", style="Dark.TPanedwindow")
 main_paned.pack(fill="both", expand=True, padx=16, pady=4)
 
-table_container = tk.Frame(main_paned, bd=1, relief="sunken")
+table_container = ctk.CTkFrame(
+    main_paned,
+    fg_color=BG_CARD,
+    border_width=1,
+    border_color=BORDER_SUBTLE,
+    corner_radius=8,
+)
 main_paned.add(table_container, weight=3)
 
-canvas = tk.Canvas(table_container, highlightthickness=0)
-scrollbar = ttk.Scrollbar(table_container, orient="vertical", command=canvas.yview)
-rows_frame = tk.Frame(canvas)
-
-rows_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-canvas.create_window((0, 0), window=rows_frame, anchor="nw")
-canvas.configure(yscrollcommand=scrollbar.set)
-
-canvas.pack(side="left", fill="both", expand=True, padx=8, pady=8)
-scrollbar.pack(side="right", fill="y")
-
-
-def _on_rules_mousewheel(event):
-    if event.num == 4:
-        canvas.yview_scroll(-1, "units")
-    elif event.num == 5:
-        canvas.yview_scroll(1, "units")
-    else:
-        step = -1 if event.delta > 0 else 1
-        canvas.yview_scroll(step, "units")
-    return "break"
+rows_frame = ctk.CTkScrollableFrame(
+    table_container,
+    fg_color=BG_CARD,
+    corner_radius=6,
+    scrollbar_fg_color=BG_CARD,
+    scrollbar_button_color="#4a4e54",
+    scrollbar_button_hover_color="#5e646c",
+)
+rows_frame.pack(fill="both", expand=True, padx=4, pady=4)
 
 
-attach_scroll_tag(canvas)
-attach_scroll_tag(rows_frame)
-root.bind_class(SCROLL_BIND_TAG, "<MouseWheel>", _on_rules_mousewheel)
-root.bind_class(SCROLL_BIND_TAG, "<Button-4>", _on_rules_mousewheel)
-root.bind_class(SCROLL_BIND_TAG, "<Button-5>", _on_rules_mousewheel)
+def _on_rules_linux_wheel(event):
+    if rows_frame.check_if_master_is_canvas(event.widget):
+        if rows_frame._parent_canvas.yview() != (0.0, 1.0):
+            step = -20 if event.num == 4 else 20
+            rows_frame._parent_canvas.yview("scroll", step, "units")
+        return "break"
+
+
+root.bind_all("<Button-4>", _on_rules_linux_wheel, add="+")
+root.bind_all("<Button-5>", _on_rules_linux_wheel, add="+")
 
 # Bottom Single Preview Pane (with Fast Canvas-Rendered Column Header Bar)
-preview_frame = tk.LabelFrame(
+preview_frame = ctk.CTkFrame(
     main_paned,
-    text="Data Preview",
-    font=("Segoe UI", 9, "bold"),
-    padx=6,
-    pady=4,
+    fg_color=BG_CARD,
+    border_width=1,
+    border_color=BORDER_SUBTLE,
+    corner_radius=8,
 )
 main_paned.add(preview_frame, weight=2)
 
-preview_info_label = tk.Label(
-    preview_frame,
+preview_header_row = ctk.CTkFrame(preview_frame, fg_color="transparent")
+preview_header_row.grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(6, 4))
+
+ctk.CTkLabel(
+    preview_header_row,
+    text="Data Preview",
+    font=("Segoe UI", 12, "bold"),
+    text_color=TEXT_SECTION,
+    height=18,
+    anchor="w",
+).pack(side="left", padx=(0, 14))
+
+preview_info_label = ctk.CTkLabel(
+    preview_header_row,
     text=f"Showing first {PREVIEW_ROW_LIMIT} rows   |   Full Dataset — Before: 0 rows  |  After: 0 rows  |  NULL cells: 0",
-    font=("Segoe UI", 8, "bold"),
-    fg="#555555",
+    font=("Segoe UI", 11, "bold"),
+    text_color=TEXT_SECONDARY,
+    height=18,
     anchor="w",
 )
-preview_info_label.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+preview_info_label.pack(side="left", fill="x", expand=True)
 
-preview_header_canvas = tk.Canvas(preview_frame, height=26, highlightthickness=0, bd=0, bg="#e8e8e8")
-preview_header_canvas.grid(row=1, column=0, sticky="ew")
+preview_header_canvas = tk.Canvas(
+    preview_frame, height=26, highlightthickness=0, bd=0, bg=BG_HEADER
+)
+preview_header_canvas.grid(row=1, column=0, sticky="ew", padx=(8, 0))
 
-preview_tree = ttk.Treeview(preview_frame, show="")
-preview_y = ttk.Scrollbar(preview_frame, orient="vertical", command=preview_tree.yview)
-preview_x = ttk.Scrollbar(preview_frame, orient="horizontal")
+preview_tree = ttk.Treeview(preview_frame, show="", style="Dark.Treeview")
+preview_y = ctk.CTkScrollbar(
+    preview_frame,
+    orientation="vertical",
+    command=preview_tree.yview,
+    fg_color=BG_CARD,
+    button_color="#4a4e54",
+    button_hover_color="#5e646c",
+)
+preview_x = ctk.CTkScrollbar(
+    preview_frame,
+    orientation="horizontal",
+    fg_color=BG_CARD,
+    button_color="#4a4e54",
+    button_hover_color="#5e646c",
+)
 
 
 def _on_preview_xscroll(*args):
@@ -1166,7 +1604,7 @@ def _on_preview_shift_mousewheel(event):
     return "break"
 
 
-preview_x.config(command=_on_preview_xscroll)
+preview_x.configure(command=_on_preview_xscroll)
 preview_tree.configure(yscrollcommand=preview_y.set, xscrollcommand=_on_tree_xview_set)
 
 for _preview_w in (preview_tree, preview_header_canvas):
@@ -1174,15 +1612,21 @@ for _preview_w in (preview_tree, preview_header_canvas):
     _preview_w.bind("<Shift-Button-4>", _on_preview_shift_mousewheel)
     _preview_w.bind("<Shift-Button-5>", _on_preview_shift_mousewheel)
 
-preview_tree.grid(row=2, column=0, sticky="nsew")
-preview_y.grid(row=2, column=1, sticky="ns")
-preview_x.grid(row=3, column=0, sticky="ew")
+preview_tree.grid(row=2, column=0, sticky="nsew", padx=(8, 0))
+preview_y.grid(row=2, column=1, sticky="ns", padx=(2, 6))
+preview_x.grid(row=3, column=0, sticky="ew", padx=(8, 0), pady=(2, 6))
 preview_frame.grid_rowconfigure(2, weight=1)
 preview_frame.grid_columnconfigure(0, weight=1)
 
 # Bottom Status Bar
-status_bar = tk.Frame(root)
+status_bar = ctk.CTkFrame(root, fg_color="transparent")
 status_bar.pack(fill="x", padx=16, pady=(4, 10))
 
-status_label = tk.Label(status_bar, text="Open a Parquet or CSV file to configure cleaning rules.", font=("Segoe UI", 9), fg="#555555")
+status_label = ctk.CTkLabel(
+    status_bar,
+    text="Open a Parquet or CSV file to configure cleaning rules.",
+    font=("Segoe UI", 12),
+    text_color=TEXT_SECONDARY,
+    anchor="w",
+)
 status_label.pack(side="left")

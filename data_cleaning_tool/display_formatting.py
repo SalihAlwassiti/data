@@ -53,15 +53,15 @@ def format_pct(count, total):
 
 
 def get_pct_red_colors(pct_val):
-    """Return (bg_hex, fg_hex) scaling smoothly from light red (>0%) to max red (>=20%)."""
+    """Return dark-mode (bg_hex, fg_hex) scaling smoothly from soft dark red (>0%) to max red (>=20%)."""
     if pct_val <= 0.0:
-        return "#f0f0f0", "#555555"
+        return "#2b2d30", "#9ca3af"
 
     t = min(pct_val / 20.0, 1.0)
-    # Interpolate from soft light red (#ffe4e4) to saturated red (#dc2626)
-    r = round(255 + (220 - 255) * t)
-    g = round(228 + (38 - 228) * t)
-    b = round(228 + (38 - 228) * t)
+    # Interpolate from subtle dark red (#5c2121) to saturated red (#dc2626)
+    r = round(92 + (220 - 92) * t)
+    g = round(33 + (38 - 33) * t)
+    b = round(33 + (38 - 33) * t)
     bg_hex = f"#{r:02x}{g:02x}{b:02x}"
-    fg_hex = "#ffffff" if t >= 0.55 else "#7f1d1d"
+    fg_hex = "#ffffff" if t >= 0.45 else "#fecaca"
     return bg_hex, fg_hex

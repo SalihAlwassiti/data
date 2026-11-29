@@ -1,8 +1,9 @@
 from functools import partial
 import os
 import threading
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
 
 if __package__:
     from .column_types import BEST_DATA_TYPES, infer_optimal_pyarrow_type
@@ -30,12 +31,93 @@ DELIMITER_OPTIONS = [
     "| (Pipe)",
 ]
 
+# Dark Mode Palette (aligned with data_cleaning_tool)
+BG_WINDOW = "#242424"
+BG_CARD = "#2b2b2b"
+BG_SURFACE = "#1b1d1f"
+BG_INPUT = "#343638"
+BG_INPUT_HOVER = "#43464a"
+BG_BUTTON = "#363a40"
+BG_BUTTON_HOVER = "#454a52"
+BG_DISABLED = "#26282a"
+BORDER_SUBTLE = "#3e4247"
+BORDER_INPUT = "#565b5e"
+BORDER_DISABLED = "#35383d"
+
+TEXT_PRIMARY = "#dce4ee"
+TEXT_SECONDARY = "#9ca3af"
+TEXT_MUTED = "#6b7280"
+TEXT_DISABLED_DIM = "#525866"
+
+ACCENT_BLUE = "#1f6aa5"
+ACCENT_BLUE_HOVER = "#144870"
+ACCENT_BLUE_DISABLED = "#263849"
+
+CANCEL_ACTIVE_BG = "#991b1b"
+CANCEL_ACTIVE_HOVER = "#b91c1c"
+
+STATUS_INFO = "#60a5fa"
+STATUS_OK = "#34d399"
+STATUS_ERR = "#f87171"
+
+MENU_BG = "#2b2d30"
 
 selected_source = None
 sampled_df = None
 row_widget_refs = []  # Ordered list of row dicts (single source of truth for order & controls)
 cancel_event = threading.Event()
 is_converting = False
+
+
+def _set_button_state(btn, state, *, active_fg=BG_BUTTON, active_hover=BG_BUTTON_HOVER, active_border=BORDER_INPUT):
+    if state == "normal":
+        btn.configure(
+            state="normal",
+            fg_color=active_fg,
+            hover_color=active_hover,
+            border_color=active_border,
+        )
+    else:
+        btn.configure(
+            state="disabled",
+            fg_color=BG_DISABLED,
+            hover_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+        )
+
+
+def _set_entry_state(entry, state):
+    if state == "normal":
+        entry.configure(
+            state="normal",
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+    else:
+        entry.configure(
+            state="disabled",
+            fg_color=BG_DISABLED,
+            border_color=BORDER_DISABLED,
+            text_color=TEXT_MUTED,
+        )
+
+
+def _set_row_keep_visuals(row, keep_state, allow_edit=True):
+    if keep_state:
+        row["col_label"].configure(text_color=TEXT_PRIMARY)
+        row["sample_label"].configure(text_color=TEXT_SECONDARY)
+        if allow_edit:
+            _set_entry_state(row["rename_entry"], "normal")
+            row["type_combo"].configure(state="normal")
+        else:
+            _set_entry_state(row["rename_entry"], "disabled")
+            row["type_combo"].configure(state="disabled")
+    else:
+        row["col_label"].configure(text_color=TEXT_MUTED)
+        row["sample_label"].configure(text_color=TEXT_DISABLED_DIM)
+        _set_entry_state(row["rename_entry"], "disabled")
+        row["type_combo"].configure(state="disabled")
 
 
 def format_sample_preview(series, max_items=3, max_total_len=34):
@@ -86,13 +168,14 @@ def load_source(source_path):
         display_name = f"[Folder] {display_name}"
 
     delim_display = "\\t" if resolved_delim == "\t" else resolved_delim
-    file_label.config(text=display_name, fg="#111111")
-    status_label.config(
+    file_label.configure(text=display_name, text_color=TEXT_PRIMARY)
+    status_label.configure(
         text=f"Loaded {len(cols)} columns (delimiter: '{delim_display}').",
-        fg="#555555",
+        text_color=TEXT_SECONDARY,
     )
     progress_bar.stop()
-    progress_bar.config(mode="determinate", value=0)
+    progress_bar.configure(mode="determinate")
+    progress_bar.set(0)
 
     search_var.set("")
     build_column_rows(cols)
@@ -105,7 +188,7 @@ def on_delimiter_change(event=None):
 
 
 def on_drop(event):
-    if is_converting or str(upload_btn["state"]) == "disabled":
+    if is_converting or upload_btn.cget("state") == "disabled":
         return
     paths = root.tk.splitlist(event.data)
     if paths:
@@ -140,29 +223,28 @@ def upload_folder():
 
 def set_controls_state(state):
     """Enable or disable both toolbar controls and every per-row widget."""
-    convert_btn.config(state=state)
-    select_all_btn.config(state=state)
-    deselect_all_btn.config(state=state)
-    suggest_btn.config(state=state)
-    search_entry.config(state=state)
-    clear_search_btn.config(state=state)
+    if state == "normal":
+        convert_btn.configure(state="normal", fg_color=ACCENT_BLUE)
+    else:
+        convert_btn.configure(state="disabled", fg_color=ACCENT_BLUE_DISABLED)
+
+    _set_button_state(select_all_btn, state)
+    _set_button_state(deselect_all_btn, state)
+    _set_button_state(suggest_btn, state)
+    _set_entry_state(search_entry, state)
+    _set_button_state(clear_search_btn, state)
 
     if state == "disabled":
         for row in row_widget_refs:
-            row["up_btn"].config(state="disabled")
-            row["down_btn"].config(state="disabled")
-            row["keep_chk"].config(state="disabled")
-            row["rename_entry"].config(state="disabled")
-            row["type_combo"].config(state="disabled")
+            _set_button_state(row["up_btn"], "disabled")
+            _set_button_state(row["down_btn"], "disabled")
+            row["keep_chk"].configure(state="disabled")
+            _set_entry_state(row["rename_entry"], "disabled")
+            row["type_combo"].configure(state="disabled")
     else:
         for row in row_widget_refs:
-            row["keep_chk"].config(state="normal")
-            if row["keep_var"].get():
-                row["rename_entry"].config(state="normal")
-                row["type_combo"].config(state="readonly")
-            else:
-                row["rename_entry"].config(state="disabled")
-                row["type_combo"].config(state="disabled")
+            row["keep_chk"].configure(state="normal")
+            _set_row_keep_visuals(row, row["keep_var"].get(), allow_edit=True)
         render_visible_rows(reset_scroll=False)
 
 
@@ -171,16 +253,7 @@ def set_all_keep(keep_state):
         return
     for row in row_widget_refs:
         row["keep_var"].set(keep_state)
-        if keep_state:
-            row["col_label"].config(fg="#111111")
-            row["sample_label"].config(fg="#555555")
-            row["rename_entry"].config(state="normal")
-            row["type_combo"].config(state="readonly")
-        else:
-            row["col_label"].config(fg="#999999")
-            row["sample_label"].config(fg="#b0b0b0")
-            row["rename_entry"].config(state="disabled")
-            row["type_combo"].config(state="disabled")
+        _set_row_keep_visuals(row, keep_state, allow_edit=True)
 
 
 def suggest_types():
@@ -234,7 +307,7 @@ def move_row(target_row, direction):
 def render_visible_rows(reset_scroll=True):
     """Grid visible rows in their current order without destroying widget state."""
     if not row_widget_refs:
-        search_count_label.config(text="")
+        search_count_label.configure(text="")
         return
 
     query = search_var.get().strip().lower()
@@ -254,30 +327,30 @@ def render_visible_rows(reset_scroll=True):
     total_visible = len(visible_rows)
     for idx, row in enumerate(visible_rows):
         grid_r = idx + 1
-        row["order_frame"].grid(row=grid_r, column=0, padx=(2, 4), pady=2)
-        row["keep_chk"].grid(row=grid_r, column=1, padx=(2, 4), pady=3)
+        row["order_frame"].grid(row=grid_r, column=0, padx=(4, 4), pady=2)
+        row["keep_chk"].grid(row=grid_r, column=1, padx=(4, 4), pady=3)
         row["col_label"].grid(row=grid_r, column=2, padx=6, pady=3, sticky="w")
-        row["sample_label"].grid(row=grid_r, column=3, padx=6, pady=3, sticky="w")
+        row["sample_label"].grid(row=grid_r, column=3, padx=6, pady=3, sticky="ew")
         row["rename_entry"].grid(row=grid_r, column=4, padx=6, pady=3, sticky="w")
         row["type_combo"].grid(row=grid_r, column=5, padx=6, pady=3, sticky="w")
 
         if is_converting:
-            row["up_btn"].config(state="disabled")
-            row["down_btn"].config(state="disabled")
+            _set_button_state(row["up_btn"], "disabled")
+            _set_button_state(row["down_btn"], "disabled")
         else:
-            row["up_btn"].config(state="disabled" if idx == 0 else "normal")
-            row["down_btn"].config(state="disabled" if idx == total_visible - 1 else "normal")
+            _set_button_state(row["up_btn"], "disabled" if idx == 0 else "normal")
+            _set_button_state(row["down_btn"], "disabled" if idx == total_visible - 1 else "normal")
 
     total_count = len(row_widget_refs)
     if query:
-        search_count_label.config(text=f"Showing {total_visible} of {total_count} columns")
+        search_count_label.configure(text=f"Showing {total_visible} of {total_count} columns")
     else:
-        search_count_label.config(text=f"{total_count} columns")
+        search_count_label.configure(text=f"{total_count} columns")
 
     rows_frame.update_idletasks()
-    canvas.configure(scrollregion=canvas.bbox("all"))
+    rows_frame._parent_canvas.configure(scrollregion=rows_frame._parent_canvas.bbox("all"))
     if reset_scroll:
-        canvas.yview_moveto(0)
+        rows_frame._parent_canvas.yview_moveto(0)
 
 
 def filter_column_rows(*args):
@@ -289,27 +362,35 @@ def build_column_rows(columns):
         widget.destroy()
     row_widget_refs.clear()
 
-    tk.Label(rows_frame, text="Order", font=("Segoe UI", 9, "bold"), width=6, anchor="center").grid(
-        row=0, column=0, padx=(2, 4), pady=(0, 6)
-    )
-    tk.Label(rows_frame, text="Keep", font=("Segoe UI", 9, "bold"), width=5, anchor="center").grid(
-        row=0, column=1, padx=(2, 4), pady=(0, 6)
-    )
-    tk.Label(rows_frame, text="Column", font=("Segoe UI", 9, "bold"), width=20, anchor="w").grid(
-        row=0, column=2, padx=6, pady=(0, 6), sticky="w"
-    )
-    tk.Label(rows_frame, text="Sample Values", font=("Segoe UI", 9, "bold"), width=30, anchor="w").grid(
-        row=0, column=3, padx=6, pady=(0, 6), sticky="w"
-    )
-    tk.Label(rows_frame, text="New Name (blank = keep)", font=("Segoe UI", 9, "bold"), width=21, anchor="w").grid(
-        row=0, column=4, padx=6, pady=(0, 6), sticky="w"
-    )
-    tk.Label(rows_frame, text="Data Type", font=("Segoe UI", 9, "bold"), width=23, anchor="w").grid(
-        row=0, column=5, padx=6, pady=(0, 6), sticky="w"
-    )
+    rows_frame.grid_columnconfigure(3, weight=1)
+
+    ctk.CTkLabel(
+        rows_frame, text="Order", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=54, height=24, anchor="center"
+    ).grid(row=0, column=0, padx=(4, 4), pady=(2, 6))
+    ctk.CTkLabel(
+        rows_frame, text="Keep", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=42, height=24, anchor="center"
+    ).grid(row=0, column=1, padx=(4, 4), pady=(2, 6))
+    ctk.CTkLabel(
+        rows_frame, text="Column", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=155, height=24, anchor="w"
+    ).grid(row=0, column=2, padx=6, pady=(2, 6), sticky="w")
+    ctk.CTkLabel(
+        rows_frame, text="Sample Values", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=215, height=24, anchor="w"
+    ).grid(row=0, column=3, padx=6, pady=(2, 6), sticky="ew")
+    ctk.CTkLabel(
+        rows_frame,
+        text="New Name (blank = keep)",
+        font=("Segoe UI", 12, "bold"),
+        text_color=TEXT_PRIMARY,
+        width=165,
+        height=24,
+        anchor="w",
+    ).grid(row=0, column=4, padx=6, pady=(2, 6), sticky="w")
+    ctk.CTkLabel(
+        rows_frame, text="Data Type", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=190, height=24, anchor="w"
+    ).grid(row=0, column=5, padx=6, pady=(2, 6), sticky="w")
 
     for col in columns:
-        keep_var = tk.BooleanVar(value=True)
+        keep_var = ctk.BooleanVar(value=True)
         sample_series = sampled_df[col] if (sampled_df is not None and col in sampled_df.columns) else None
         sample_text = format_sample_preview(sample_series)
         initial_type = infer_optimal_pyarrow_type(sample_series, allow_narrow=False)
@@ -321,81 +402,125 @@ def build_column_rows(columns):
             "last_valid_type": initial_type,
         }
 
-        order_frame = tk.Frame(rows_frame)
-        up_btn = tk.Button(
+        order_frame = ctk.CTkFrame(rows_frame, fg_color="transparent")
+        up_btn = ctk.CTkButton(
             order_frame,
             text="▲",
-            font=("Segoe UI", 7),
-            width=2,
-            padx=0,
-            pady=0,
+            font=("Segoe UI", 10),
+            width=24,
+            height=22,
+            corner_radius=4,
+            border_width=1,
+            fg_color=BG_BUTTON,
+            hover_color=BG_BUTTON_HOVER,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED_DIM,
             command=lambda r=row_item: move_row(r, -1),
         )
-        up_btn.pack(side="left", padx=(0, 1))
+        up_btn.pack(side="left", padx=(0, 2))
 
-        down_btn = tk.Button(
+        down_btn = ctk.CTkButton(
             order_frame,
             text="▼",
-            font=("Segoe UI", 7),
-            width=2,
-            padx=0,
-            pady=0,
+            font=("Segoe UI", 10),
+            width=24,
+            height=22,
+            corner_radius=4,
+            border_width=1,
+            fg_color=BG_BUTTON,
+            hover_color=BG_BUTTON_HOVER,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED_DIM,
             command=lambda r=row_item: move_row(r, 1),
         )
         down_btn.pack(side="left")
 
-        col_label = tk.Label(rows_frame, text=col, font=("Segoe UI", 9), width=20, anchor="w", fg="#111111")
-
-        sample_label = tk.Label(
+        short_col = (col[:20] + "…") if len(col) > 21 else col
+        col_label = ctk.CTkLabel(
             rows_frame,
-            text=sample_text,
-            font=("Consolas", 8),
-            width=34,
+            text=short_col,
+            font=("Segoe UI", 12),
+            width=155,
+            height=24,
             anchor="w",
-            fg="#555555",
+            text_color=TEXT_PRIMARY,
         )
 
-        rename_entry = tk.Entry(rows_frame, font=("Consolas", 9), width=21)
+        sample_label = ctk.CTkLabel(
+            rows_frame,
+            text=sample_text,
+            font=("Consolas", 11),
+            width=215,
+            height=24,
+            anchor="w",
+            text_color=TEXT_SECONDARY,
+        )
 
-        type_combo = ttk.Combobox(
+        rename_entry = ctk.CTkEntry(
+            rows_frame,
+            font=("Consolas", 11),
+            width=165,
+            height=24,
+            corner_radius=5,
+            border_width=1,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+
+        type_combo = ctk.CTkOptionMenu(
             rows_frame,
             values=BEST_DATA_TYPES,
-            font=("Consolas", 9),
-            width=22,
-            state="readonly",
+            font=("Consolas", 11),
+            dropdown_font=("Consolas", 11),
+            width=190,
+            height=24,
+            corner_radius=5,
+            fg_color=BG_INPUT,
+            button_color=BG_BUTTON,
+            button_hover_color=BG_BUTTON_HOVER,
+            dropdown_fg_color=MENU_BG,
+            dropdown_hover_color=ACCENT_BLUE,
+            dropdown_text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED_DIM,
+            dynamic_resizing=False,
         )
         type_combo.set(initial_type)
 
-        def on_combo_select(event, r=row_item, cb=type_combo):
-            chosen = cb.get().strip()
-            if not chosen or chosen.startswith("---"):
+        # Dim section headers inside the type dropdown menu so they read as non-selectable dividers
+        for m_idx, dtype_val in enumerate(BEST_DATA_TYPES):
+            if dtype_val.startswith("---"):
+                type_combo._dropdown_menu.entryconfigure(m_idx, state="disabled", foreground=TEXT_MUTED)
+
+        def on_combo_select(chosen, r=row_item, cb=type_combo):
+            chosen_clean = str(chosen).strip()
+            if not chosen_clean or chosen_clean.startswith("---"):
                 cb.set(r["last_valid_type"])
             else:
-                r["last_valid_type"] = chosen
+                r["last_valid_type"] = chosen_clean
 
-        type_combo.bind("<<ComboboxSelected>>", on_combo_select)
+        type_combo.configure(command=on_combo_select)
 
-        def on_toggle(
-            var=keep_var,
-            lbl=col_label,
-            s_lbl=sample_label,
-            r_ent=rename_entry,
-            t_cb=type_combo,
-        ):
+        def on_toggle(r=row_item):
             if is_converting:
                 return
-            if var.get():
-                lbl.config(fg="#111111")
-                s_lbl.config(fg="#555555")
-                r_ent.config(state="normal")
-                t_cb.config(state="readonly")
-            else:
-                lbl.config(fg="#999999")
-                s_lbl.config(fg="#b0b0b0")
-                r_ent.config(state="disabled")
-                t_cb.config(state="disabled")
+            _set_row_keep_visuals(r, r["keep_var"].get(), allow_edit=True)
 
-        keep_chk = tk.Checkbutton(rows_frame, variable=keep_var, command=on_toggle)
+        keep_chk = ctk.CTkCheckBox(
+            rows_frame,
+            text="",
+            variable=keep_var,
+            width=24,
+            height=24,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            border_width=2,
+            command=on_toggle,
+        )
 
         row_item.update(
             {
@@ -415,10 +540,10 @@ def build_column_rows(columns):
 
 
 def update_progress_ui(files_done, rows_done, pct):
-    progress_bar["value"] = pct
-    status_label.config(
+    progress_bar.set(max(0.0, min(1.0, pct / 100.0)))
+    status_label.configure(
         text=f"Streaming: {files_done:,} CSV(s) ({rows_done:,} rows) — {pct:.1f}%",
-        fg="#1f6aa5",
+        text_color=STATUS_INFO,
     )
 
 
@@ -488,16 +613,23 @@ def start_conversion():
 
     is_converting = True
     cancel_event.clear()
-    upload_btn.config(state="disabled")
-    folder_btn.config(state="disabled")
-    delimiter_combo.config(state="disabled")
-    pyarrow_engine_toggle.config(state="disabled")
+    _set_button_state(upload_btn, "disabled")
+    _set_button_state(folder_btn, "disabled")
+    delimiter_combo.configure(state="disabled")
+    pyarrow_engine_toggle.configure(state="disabled")
     set_controls_state("disabled")
-    cancel_btn.config(state="normal")
+    cancel_btn.configure(
+        state="normal",
+        fg_color=CANCEL_ACTIVE_BG,
+        hover_color=CANCEL_ACTIVE_HOVER,
+        border_color="#dc2626",
+        text_color="#ffffff",
+    )
 
     progress_bar.stop()
-    progress_bar.config(mode="determinate", value=0)
-    status_label.config(text=f"Streaming source ({engine_text})...", fg="#1f6aa5")
+    progress_bar.configure(mode="determinate")
+    progress_bar.set(0)
+    status_label.configure(text=f"Streaming source ({engine_text})...", text_color=STATUS_INFO)
 
     threading.Thread(
         target=convert_to_parquet_streaming,
@@ -519,8 +651,14 @@ def start_conversion():
 
 def request_cancel():
     cancel_event.set()
-    cancel_btn.config(state="disabled")
-    status_label.config(text="Cancelling after current chunk...", fg="#c0392b")
+    cancel_btn.configure(
+        state="disabled",
+        fg_color=BG_DISABLED,
+        hover_color=BG_DISABLED,
+        border_color=BORDER_DISABLED,
+        text_color=TEXT_MUTED,
+    )
+    status_label.configure(text="Cancelling after current chunk...", text_color=STATUS_ERR)
 
 
 def on_window_close():
@@ -550,26 +688,46 @@ def finish_ui(message, is_error=False):
     if not root.winfo_exists():
         return
 
-    upload_btn.config(state="normal")
-    folder_btn.config(state="normal")
-    delimiter_combo.config(state="normal")
-    pyarrow_engine_toggle.config(state="normal")
+    _set_button_state(upload_btn, "normal")
+    _set_button_state(folder_btn, "normal")
+    delimiter_combo.configure(state="normal")
+    pyarrow_engine_toggle.configure(state="normal")
     set_controls_state("normal")
-    cancel_btn.config(state="disabled")
+    cancel_btn.configure(
+        state="disabled",
+        fg_color=BG_DISABLED,
+        hover_color=BG_DISABLED,
+        border_color=BORDER_DISABLED,
+        text_color=TEXT_MUTED,
+    )
 
     progress_bar.stop()
-    progress_bar.config(mode="determinate", value=0 if is_error else 100)
-    status_label.config(text=message, fg="#c0392b" if is_error else "#27ae60")
+    progress_bar.configure(mode="determinate")
+    progress_bar.set(0.0 if is_error else 1.0)
+    status_label.configure(text=message, text_color=STATUS_ERR if is_error else STATUS_OK)
     if is_error and message != "Conversion cancelled.":
         messagebox.showerror("Conversion Failed", message)
 
 
-# --- Desktop Window ---
-root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
+# --- CustomTkinter Dark Mode Setup & Desktop Window ---
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+if HAS_DND:
+    class _CTkDnD(ctk.CTk, TkinterDnD.DnDWrapper):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.TkdndVersion = TkinterDnD.require(self)
+
+    root = _CTkDnD()
+else:
+    root = ctk.CTk()
+
 root.title("CSV / Archive / Folder to Parquet")
 root.geometry("1120x580")
 root.minsize(980, 440)
 root.resizable(True, True)
+root.configure(fg_color=BG_WINDOW)
 root.protocol("WM_DELETE_WINDOW", on_window_close)
 
 if HAS_DND:
@@ -577,21 +735,56 @@ if HAS_DND:
     root.dnd_bind("<<Drop>>", on_drop)
 
 # Top bar: Upload File + Select Folder + PyArrow Engine Toggle
-top_frame = tk.Frame(root)
-top_frame.pack(fill="x", padx=20, pady=(16, 8))
+top_frame = ctk.CTkFrame(root, fg_color="transparent")
+top_frame.pack(fill="x", padx=20, pady=(14, 8))
 
-upload_btn = tk.Button(top_frame, text="Upload File", font=("Segoe UI", 10, "bold"), width=12, command=upload_file)
+upload_btn = ctk.CTkButton(
+    top_frame,
+    text="Upload File",
+    font=("Segoe UI", 12, "bold"),
+    width=105,
+    height=30,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_BUTTON,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_INPUT,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    command=upload_file,
+)
 upload_btn.pack(side="left")
 
-folder_btn = tk.Button(top_frame, text="Select Folder", font=("Segoe UI", 10, "bold"), width=13, command=upload_folder)
+folder_btn = ctk.CTkButton(
+    top_frame,
+    text="Select Folder",
+    font=("Segoe UI", 12, "bold"),
+    width=112,
+    height=30,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_BUTTON,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_INPUT,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    command=upload_folder,
+)
 folder_btn.pack(side="left", padx=(6, 0))
 
-use_pyarrow_engine_var = tk.BooleanVar(value=False)
-pyarrow_engine_toggle = tk.Checkbutton(
+use_pyarrow_engine_var = ctk.BooleanVar(value=False)
+pyarrow_engine_toggle = ctk.CTkCheckBox(
     top_frame,
     text="Use PyArrow engine",
     variable=use_pyarrow_engine_var,
-    font=("Segoe UI", 9, "bold"),
+    font=("Segoe UI", 12, "bold"),
+    height=24,
+    checkbox_width=18,
+    checkbox_height=18,
+    corner_radius=4,
+    border_width=2,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
 )
 pyarrow_engine_toggle.pack(side="right")
 
@@ -600,136 +793,248 @@ prompt_hint = (
     if HAS_DND
     else "Select a .csv, .tar.gz, .zip, or folder"
 )
-file_label = tk.Label(
+file_label = ctk.CTkLabel(
     top_frame,
     text=prompt_hint,
-    font=("Segoe UI", 10),
-    fg="#555555",
+    font=("Segoe UI", 12),
+    text_color=TEXT_SECONDARY,
+    anchor="w",
 )
-file_label.pack(side="left", padx=12)
+file_label.pack(side="left", padx=12, fill="x", expand=True)
 
 # Bulk action & delimiter toolbar
-toolbar_frame = tk.Frame(root)
+toolbar_frame = ctk.CTkFrame(root, fg_color="transparent")
 toolbar_frame.pack(fill="x", padx=20, pady=(0, 6))
 
-select_all_btn = tk.Button(
-    toolbar_frame, text="Select All", font=("Segoe UI", 8), state="disabled", command=lambda: set_all_keep(True)
+select_all_btn = ctk.CTkButton(
+    toolbar_frame,
+    text="Select All",
+    font=("Segoe UI", 11),
+    width=90,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
+    command=lambda: set_all_keep(True),
 )
 select_all_btn.pack(side="left", padx=(0, 6))
 
-deselect_all_btn = tk.Button(
-    toolbar_frame, text="Deselect All", font=("Segoe UI", 8), state="disabled", command=lambda: set_all_keep(False)
+deselect_all_btn = ctk.CTkButton(
+    toolbar_frame,
+    text="Deselect All",
+    font=("Segoe UI", 11),
+    width=96,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
+    command=lambda: set_all_keep(False),
 )
 deselect_all_btn.pack(side="left", padx=(0, 14))
 
-suggest_btn = tk.Button(
-    toolbar_frame, text="Auto-Suggest Narrow Types", font=("Segoe UI", 8, "bold"), state="disabled", command=suggest_types
+suggest_btn = ctk.CTkButton(
+    toolbar_frame,
+    text="Auto-Suggest Narrow Types",
+    font=("Segoe UI", 11, "bold"),
+    width=180,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
+    command=suggest_types,
 )
 suggest_btn.pack(side="left")
 
-delimiter_var = tk.StringVar(value="Auto")
-delimiter_combo = ttk.Combobox(
+delimiter_var = ctk.StringVar(value="Auto")
+delimiter_combo = ctk.CTkOptionMenu(
     toolbar_frame,
-    textvariable=delimiter_var,
+    variable=delimiter_var,
     values=DELIMITER_OPTIONS,
-    font=("Segoe UI", 8),
-    width=13,
+    font=("Segoe UI", 11),
+    dropdown_font=("Segoe UI", 11),
+    width=125,
+    height=26,
+    corner_radius=6,
+    fg_color=BG_INPUT,
+    button_color=BG_BUTTON,
+    button_hover_color=BG_BUTTON_HOVER,
+    dropdown_fg_color=MENU_BG,
+    dropdown_hover_color=ACCENT_BLUE,
+    dropdown_text_color=TEXT_PRIMARY,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    dynamic_resizing=False,
+    command=on_delimiter_change,
 )
 delimiter_combo.pack(side="right")
-delimiter_combo.bind("<<ComboboxSelected>>", on_delimiter_change)
 
-tk.Label(toolbar_frame, text="Delimiter:", font=("Segoe UI", 8, "bold")).pack(side="right", padx=(12, 4))
+ctk.CTkLabel(
+    toolbar_frame,
+    text="Delimiter:",
+    font=("Segoe UI", 11, "bold"),
+    text_color=TEXT_PRIMARY,
+).pack(side="right", padx=(12, 6))
 
 # Column search bar
-search_frame = tk.Frame(root)
+search_frame = ctk.CTkFrame(root, fg_color="transparent")
 search_frame.pack(fill="x", padx=20, pady=(0, 6))
 
-tk.Label(search_frame, text="Filter columns:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+ctk.CTkLabel(
+    search_frame,
+    text="Filter columns:",
+    font=("Segoe UI", 11, "bold"),
+    text_color=TEXT_PRIMARY,
+).pack(side="left", padx=(0, 6))
 
-search_var = tk.StringVar()
+search_var = ctk.StringVar()
 search_var.trace_add("write", filter_column_rows)
-search_entry = tk.Entry(search_frame, textvariable=search_var, font=("Segoe UI", 9), width=30, state="disabled")
+search_entry = ctk.CTkEntry(
+    search_frame,
+    textvariable=search_var,
+    font=("Segoe UI", 12),
+    width=230,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_MUTED,
+    state="disabled",
+)
 search_entry.pack(side="left")
 search_entry.bind("<Escape>", lambda e: clear_search())
 
-clear_search_btn = tk.Button(
-    search_frame, text="Clear", font=("Segoe UI", 8), state="disabled", command=clear_search
+clear_search_btn = ctk.CTkButton(
+    search_frame,
+    text="Clear",
+    font=("Segoe UI", 11),
+    width=62,
+    height=26,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_BUTTON_HOVER,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    state="disabled",
+    command=clear_search,
 )
 clear_search_btn.pack(side="left", padx=(6, 0))
 
-search_count_label = tk.Label(search_frame, text="", font=("Segoe UI", 8), fg="#666666")
+search_count_label = ctk.CTkLabel(
+    search_frame,
+    text="",
+    font=("Segoe UI", 11),
+    text_color=TEXT_SECONDARY,
+)
 search_count_label.pack(side="left", padx=10)
 
 # Scrollable column table
-table_container = tk.Frame(root, bd=1, relief="sunken")
+table_container = ctk.CTkFrame(
+    root,
+    fg_color=BG_CARD,
+    border_width=1,
+    border_color=BORDER_SUBTLE,
+    corner_radius=8,
+)
 table_container.pack(fill="both", expand=True, padx=20, pady=4)
 
-canvas = tk.Canvas(table_container, highlightthickness=0)
-scrollbar = ttk.Scrollbar(table_container, orient="vertical", command=canvas.yview)
-rows_frame = tk.Frame(canvas)
-
-rows_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-canvas.create_window((0, 0), window=rows_frame, anchor="nw")
-canvas.configure(yscrollcommand=scrollbar.set)
-
-canvas.pack(side="left", fill="both", expand=True, padx=8, pady=8)
-scrollbar.pack(side="right", fill="y")
-
-
-def _on_mousewheel(event):
-    if event.num == 4:
-        canvas.yview_scroll(-1, "units")
-    elif event.num == 5:
-        canvas.yview_scroll(1, "units")
-    else:
-        step = -1 if event.delta > 0 else 1
-        canvas.yview_scroll(step, "units")
+rows_frame = ctk.CTkScrollableFrame(
+    table_container,
+    fg_color=BG_CARD,
+    corner_radius=6,
+    scrollbar_fg_color=BG_CARD,
+    scrollbar_button_color="#4a4e54",
+    scrollbar_button_hover_color="#5e646c",
+)
+rows_frame.pack(fill="both", expand=True, padx=4, pady=4)
 
 
-def _bind_mousewheel(event):
-    root.bind_all("<MouseWheel>", _on_mousewheel)
-    root.bind_all("<Button-4>", _on_mousewheel)
-    root.bind_all("<Button-5>", _on_mousewheel)
+def _on_rules_linux_wheel(event):
+    if rows_frame.check_if_master_is_canvas(event.widget):
+        if rows_frame._parent_canvas.yview() != (0.0, 1.0):
+            step = -20 if event.num == 4 else 20
+            rows_frame._parent_canvas.yview("scroll", step, "units")
+        return "break"
 
 
-def _unbind_mousewheel(event):
-    root.unbind_all("<MouseWheel>")
-    root.unbind_all("<Button-4>")
-    root.unbind_all("<Button-5>")
-
-
-canvas.bind("<Enter>", _bind_mousewheel)
-canvas.bind("<Leave>", _unbind_mousewheel)
+root.bind_all("<Button-4>", _on_rules_linux_wheel, add="+")
+root.bind_all("<Button-5>", _on_rules_linux_wheel, add="+")
 
 # Bottom action bar + progress bar
-bottom_frame = tk.Frame(root)
+bottom_frame = ctk.CTkFrame(root, fg_color="transparent")
 bottom_frame.pack(fill="x", padx=20, pady=(10, 16))
 
-action_row = tk.Frame(bottom_frame)
+action_row = ctk.CTkFrame(bottom_frame, fg_color="transparent")
 action_row.pack(fill="x")
 
-convert_btn = tk.Button(
+convert_btn = ctk.CTkButton(
     action_row,
     text="Convert to Parquet",
-    font=("Segoe UI", 10, "bold"),
-    width=18,
+    font=("Segoe UI", 12, "bold"),
+    fg_color=ACCENT_BLUE_DISABLED,
+    hover_color=ACCENT_BLUE_HOVER,
+    text_color="#ffffff",
+    text_color_disabled="#8a96a3",
+    width=155,
+    height=32,
+    corner_radius=6,
     state="disabled",
     command=start_conversion,
 )
 convert_btn.pack(side="left")
 
-cancel_btn = tk.Button(
+cancel_btn = ctk.CTkButton(
     action_row,
     text="Cancel",
-    font=("Segoe UI", 9),
-    width=10,
+    font=("Segoe UI", 12),
+    width=84,
+    height=32,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    hover_color=BG_DISABLED,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_MUTED,
+    text_color_disabled=TEXT_MUTED,
     state="disabled",
     command=request_cancel,
 )
 cancel_btn.pack(side="left", padx=(8, 0))
 
-status_label = tk.Label(action_row, text="", font=("Segoe UI", 9))
-status_label.pack(side="left", padx=12)
+status_label = ctk.CTkLabel(
+    action_row,
+    text="",
+    font=("Segoe UI", 12),
+    text_color=TEXT_SECONDARY,
+    anchor="w",
+)
+status_label.pack(side="left", padx=12, fill="x", expand=True)
 
-progress_bar = ttk.Progressbar(bottom_frame, orient="horizontal", mode="determinate", maximum=100)
+progress_bar = ctk.CTkProgressBar(
+    bottom_frame,
+    orientation="horizontal",
+    mode="determinate",
+    height=10,
+    corner_radius=5,
+    fg_color=BG_SURFACE,
+    progress_color=ACCENT_BLUE,
+)
+progress_bar.set(0)
 progress_bar.pack(fill="x", pady=(10, 0))
