@@ -1,0 +1,157 @@
+import re
+
+import pyarrow.parquet as pq
+
+if __package__:
+    from .display_formatting import format_pct
+else:
+    from display_formatting import format_pct
+
+
+NO_NULL_SENTINEL = "__DUCKDB_NO_NULL_9F8E7D__"
+
+
+def quote_ident(identifier):
+    """Double-quote a SQL column identifier safely for DuckDB."""
+    return '"' + str(identifier).replace('"', '""') + '"'
+
+
+def quote_literal(value):
+    """Single-quote a SQL string literal safely."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def escape_duckdb_glob(path_str):
+    """Escape glob metacharacters (*, ?, [) so literal brackets/wildcards in paths open safely."""
+    return (
+        path_str.replace("[", "[[]")
+        .replace("*", "[*]")
+        .replace("?", "[?]")
+    )
+
+
+def make_unique_alias(base_name, existing_cols):
+    """Return a SQL column alias guaranteed not to collide with dataset column names."""
+    existing_lower = {c.lower() for c in existing_cols}
+    candidate = base_name
+    counter = 1
+    while candidate.lower() in existing_lower:
+        candidate = f"{base_name}_{counter}"
+        counter += 1
+    return candidate
+
+
+def classify_data_type(type_str):
+    """Classify PyArrow or DuckDB type strings without substring false positives."""
+    t = str(type_str).upper().strip()
+
+    # Unwrap PyArrow dictionary<values=..., indices=..., ordered=...> to its value type
+    if t.startswith("DICTIONARY<"):
+        m = re.search(r"VALUES\s*=\s*(.+?)(?:,\s*INDICES\s*=|>)", t)
+        if m:
+            return classify_data_type(m.group(1).strip())
+        return "other"
+
+    if any(k in t for k in ("LIST", "ARRAY", "MAP", "[]")):
+        return "list_or_map"
+    if "STRUCT" in t:
+        return "struct"
+    if "BOOL" in t:
+        return "boolean"
+    if not t.startswith("INTERVAL") and any(k in t for k in ("DATE", "TIMESTAMP", "TIME")):
+        return "temporal"
+    if re.search(r"\b(FLOAT|FLOAT16|FLOAT32|FLOAT64|HALFFLOAT|DOUBLE|REAL)\b", t):
+        return "float"
+    if re.search(
+        r"\b(INT|INT8|INT16|INT32|INT64|UINT8|UINT16|UINT32|UINT64|"
+        r"TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|"
+        r"UINTEGER|UBIGINT|UHUGEINT|DECIMAL|NUMERIC)\b",
+        t,
+    ):
+        return "integer"
+    if re.search(r"\b(VARCHAR|CHAR|TEXT|STRING|LARGE_STRING|UTF8|LARGE_UTF8)\b", t):
+        return "text"
+    return "other"
+
+
+def is_numeric_category(category):
+    return category in ("integer", "float")
+
+
+def fetch_arrow_compat(con, sql):
+    """Execute SQL and return a PyArrow Table across all DuckDB 1.x versions."""
+    rel = con.sql(sql)
+    if hasattr(rel, "to_arrow_table"):
+        return rel.to_arrow_table()
+    if hasattr(rel, "fetch_arrow_table"):
+        return rel.fetch_arrow_table()
+    return rel.arrow().read_all()
+
+
+def compute_column_preview_stats(con, relation_expr, col_cat_pairs, include_unique=False):
+    """Compute full-dataset null %, blank %, and optional unique counts per column in one pass."""
+    if not col_cat_pairs:
+        return {}
+
+    select_parts = ["COUNT(*)"]
+    for col_name, cat in col_cat_pairs:
+        q_col = quote_ident(col_name)
+        null_expr = f"SUM(CASE WHEN {q_col} IS NULL THEN 1 ELSE 0 END)"
+        if cat == "text":
+            blank_expr = f"SUM(CASE WHEN {q_col} IS NOT NULL AND regexp_matches({q_col}, '^\\s*$') THEN 1 ELSE 0 END)"
+        elif cat == "list_or_map":
+            blank_expr = f"SUM(CASE WHEN {q_col} IS NOT NULL AND len({q_col}) = 0 THEN 1 ELSE 0 END)"
+        else:
+            blank_expr = "0"
+
+        if include_unique:
+            select_parts.extend([null_expr, blank_expr, f"COUNT(DISTINCT {q_col})"])
+        else:
+            select_parts.extend([null_expr, blank_expr])
+
+    row = con.execute(f"SELECT {', '.join(select_parts)} FROM {relation_expr}").fetchall()[0]
+    total = row[0] or 0
+    stats_map = {}
+    offset = 1
+    stride = 3 if include_unique else 2
+    for col_name, _ in col_cat_pairs:
+        null_cnt = row[offset] or 0
+        blank_cnt = row[offset + 1] or 0
+        uniq_cnt = (row[offset + 2] or 0) if include_unique else None
+        offset += stride
+
+        null_pct_val = ((null_cnt / total) * 100.0) if (total > 0 and null_cnt > 0) else 0.0
+        blank_pct_val = ((blank_cnt / total) * 100.0) if (total > 0 and blank_cnt > 0) else 0.0
+
+        stats_map[col_name] = {
+            "null_pct": format_pct(null_cnt, total),
+            "null_pct_val": null_pct_val,
+            "blank_pct": format_pct(blank_cnt, total),
+            "blank_pct_val": blank_pct_val,
+            "unique_count": uniq_cnt,
+        }
+    return stats_map
+
+
+def get_pyarrow_parquet_schema_map(source_path):
+    """Read PyArrow field dtypes directly from Parquet metadata."""
+    if not source_path.lower().endswith(".parquet"):
+        return {}
+    try:
+        pa_schema = pq.read_schema(source_path)
+        return {field.name: str(field.type) for field in pa_schema}
+    except Exception:
+        return {}
+
+
+def build_source_relation_sql(source_path):
+    """Build a glob-safe DuckDB table-function expression keeping empty CSV strings as ''."""
+    norm = source_path.replace("\\", "/")
+    escaped_file = escape_duckdb_glob(norm)
+    if norm.lower().endswith(".parquet"):
+        return f"read_parquet({quote_literal(escaped_file)})"
+    return f"read_csv_auto({quote_literal(escaped_file)}, nullstr=[{quote_literal(NO_NULL_SENTINEL)}])"
+
+
+def build_null_sum_expr(kept_cols):
+    return " + ".join(f"(CASE WHEN {quote_ident(c)} IS NULL THEN 1 ELSE 0 END)" for c in kept_cols)
