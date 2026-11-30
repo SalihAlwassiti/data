@@ -88,12 +88,9 @@ def fetch_arrow_compat(con, sql):
     return rel.arrow().read_all()
 
 
-def compute_column_preview_stats(con, relation_expr, col_cat_pairs, include_unique=False):
-    """Compute full-dataset null %, blank %, and optional unique counts per column in one pass."""
-    if not col_cat_pairs:
-        return {}
-
-    select_parts = ["COUNT(*)"]
+def compute_preview_summary(con, relation_expr, col_cat_pairs, *, include_unique=False, extra_aggregates=()):
+    """Collect row totals, column stats, and additional aggregates in one scan."""
+    select_parts = ["COUNT(*)", *extra_aggregates]
     for col_name, cat in col_cat_pairs:
         q_col = quote_ident(col_name)
         null_expr = f"SUM(CASE WHEN {q_col} IS NULL THEN 1 ELSE 0 END)"
@@ -111,11 +108,13 @@ def compute_column_preview_stats(con, relation_expr, col_cat_pairs, include_uniq
 
     row = con.execute(f"SELECT {', '.join(select_parts)} FROM {relation_expr}").fetchall()[0]
     total = row[0] or 0
+    total_nulls = 0
     stats_map = {}
-    offset = 1
+    offset = 1 + len(extra_aggregates)
     stride = 3 if include_unique else 2
     for col_name, _ in col_cat_pairs:
         null_cnt = row[offset] or 0
+        total_nulls += null_cnt
         blank_cnt = row[offset + 1] or 0
         uniq_cnt = (row[offset + 2] or 0) if include_unique else None
         offset += stride
@@ -130,7 +129,7 @@ def compute_column_preview_stats(con, relation_expr, col_cat_pairs, include_uniq
             "blank_pct_val": blank_pct_val,
             "unique_count": uniq_cnt,
         }
-    return stats_map
+    return total, total_nulls, stats_map, row[1 : 1 + len(extra_aggregates)]
 
 
 def get_pyarrow_parquet_schema_map(source_path):

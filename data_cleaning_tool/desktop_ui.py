@@ -2,6 +2,7 @@ from functools import partial
 import math
 import os
 import threading
+from time import perf_counter
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import tkinter.font as tkfont
@@ -111,9 +112,32 @@ header_keep_var = None
 header_keep_chk = None
 steps_window_visible = False
 is_busy = False
+row_state_job = None
+steps_job = None
+displayed_steps = None
+
+
+def run_ui_batches(work, is_current=lambda: True):
+    """Yield to Tk between slices of widget work."""
+    def advance():
+        if not is_current():
+            return
+        deadline = perf_counter() + 0.012
+        for _ in work:
+            if perf_counter() >= deadline:
+                root.after(1, advance)
+                return
+
+    root.after(1, advance)
+
+
+def _display_worker_result(callback, *args):
+    run_ui_batches(callback(*args))
 
 
 def _set_entry_state(entry, state):
+    if entry.cget("state") == state:
+        return
     if state == "normal":
         entry.configure(
             state="normal",
@@ -234,7 +258,7 @@ def load_source(source_path):
         args=(
             source_path,
             rel_sql,
-            partial(root.after, 0, _on_load_done),
+            partial(root.after, 0, _display_worker_result, _on_load_done),
             partial(root.after, 0, _on_worker_error),
         ),
         daemon=True,
@@ -252,9 +276,9 @@ def _on_load_done(
     sample_table,
     elapsed,
 ):
-    global selected_source, source_relation_sql, total_source_rows, raw_total_nulls, is_busy
+    global selected_source, source_relation_sql, total_source_rows, raw_total_nulls, is_busy, row_state_job
 
-    is_busy = False
+    row_state_job = None
     selected_source = source_path
     source_relation_sql = rel_sql
     total_source_rows = total_rows
@@ -271,8 +295,9 @@ def _on_load_done(
         if col_name in numeric_stats_map:
             display_info_map[col_name] = numeric_stats_map[col_name]
         else:
-            non_nulls = [v for v in sample_table[col_name].to_pylist() if v is not None]
-            display_info_map[col_name] = format_preview_cell(non_nulls[0]) if non_nulls else "NULL"
+            first_value = next((v for v in sample_table[col_name].to_pylist() if v is not None), None)
+            display_info_map[col_name] = format_preview_cell(first_value)
+            yield
 
     dedup_mode_var.set("Composite Key")
     row_dedup_var.set(False)
@@ -281,9 +306,9 @@ def _on_load_done(
     export_limit_mode_var.set("All Rows")
     export_limit_val_var.set("")
 
-    build_column_rows(col_specs, display_info_map)
+    yield from build_column_rows(col_specs, display_info_map)
     sync_date_dedup_options(reset_to_default=True)
-    render_preview(sample_table, col_preview_stats)
+    yield from render_preview(sample_table, col_preview_stats)
     refresh_steps_window()
 
     preview_info_label.configure(
@@ -296,7 +321,8 @@ def _on_load_done(
         text_color=TEXT_PRIMARY,
     )
 
-    set_controls_state("normal")
+    is_busy = False
+    set_controls_state("normal", update_rows=False)
     _set_upload_and_cancel_busy(False)
     status_label.configure(
         text=f"Loaded in {format_duration(elapsed)}.",
@@ -378,7 +404,8 @@ def parse_export_limit():
     return "all", None
 
 
-def set_controls_state(state):
+def set_controls_state(state, *, update_rows=True):
+    global row_state_job
     has_source = bool(selected_source)
     effective = state if has_source else "disabled"
 
@@ -412,34 +439,43 @@ def set_controls_state(state):
             border_color=BORDER_INPUT if effective == "normal" else BORDER_DISABLED,
         )
 
-    for row in row_widget_refs:
-        row["keep_chk"].configure(state=effective)
-        row_effective = effective if row["keep_var"].get() else "disabled"
-        _set_entry_state(row["find_entry"], row_effective)
-        _set_entry_state(row["replace_entry"], row_effective)
-        if row_effective == "normal":
-            row["rules_mb"].configure(state="normal")
-            _update_row_rules_button(row)
-        else:
-            row["rules_mb"].configure(
-                state="disabled",
-                fg_color=BG_DISABLED,
-                border_color=BORDER_DISABLED,
-                text_color=TEXT_DISABLED_DIM,
-            )
+    row_state_job = job = object()
+    if not update_rows:
+        return
+
+    def update_row_controls():
+        for row in row_widget_refs:
+            row_effective = effective if row["keep_var"].get() else "disabled"
+            if row["keep_chk"].cget("state") == effective and row["rules_mb"].cget("state") == row_effective:
+                continue
+            row["keep_chk"].configure(state=effective)
+            _set_entry_state(row["find_entry"], row_effective)
+            _set_entry_state(row["replace_entry"], row_effective)
+            if row_effective == "normal":
+                row["rules_mb"].configure(state="normal")
+                _update_row_rules_button(row)
+            else:
+                row["rules_mb"].configure(
+                    state="disabled",
+                    fg_color=BG_DISABLED,
+                    border_color=BORDER_DISABLED,
+                    text_color=TEXT_DISABLED_DIM,
+                )
+            yield
+
+    run_ui_batches(update_row_controls(), lambda: row_state_job is job)
 
 
 def _update_row_rules_button(row):
-    active_labels = [label for var_key, label, _ in RULE_OPTIONS if row[var_key].get()]
-    active_short = [short for var_key, _, short in RULE_OPTIONS if row[var_key].get()]
+    active_rules = [(label, short) for var_key, label, short in RULE_OPTIONS if row[var_key].get()]
 
-    count = len(active_labels)
+    count = len(active_rules)
     if count == 0:
         label_text = "None ▾"
     elif count == 1:
-        label_text = f"{active_labels[0]} ▾"
+        label_text = f"{active_rules[0][0]} ▾"
     elif count <= 4:
-        label_text = f"{', '.join(active_short)} ▾"
+        label_text = f"{', '.join(short for _, short in active_rules)} ▾"
     else:
         label_text = f"{count} Rules ▾"
 
@@ -500,7 +536,8 @@ def sync_date_dedup_options(reset_to_default=False):
         r["col"] for r in row_widget_refs if r["keep_var"].get() and r["category"] == "temporal"
     ]
     options = ["By Order"] + kept_date_cols
-    first_by_cb.configure(values=options)
+    if first_by_cb.cget("values") != options:
+        first_by_cb.configure(values=options)
     current_val = first_by_var.get()
     if reset_to_default or current_val not in options:
         first_by_var.set("By Order")
@@ -549,8 +586,9 @@ def on_header_keep_toggle():
         return
     new_val = header_keep_var.get()
     for row in row_widget_refs:
-        row["keep_var"].set(new_val)
-        _apply_row_keep_visual_state(row)
+        if row["keep_var"].get() != new_val:
+            row["keep_var"].set(new_val)
+            _apply_row_keep_visual_state(row)
     _sync_all_headers()
     sync_date_dedup_options(reset_to_default=False)
     refresh_steps_window()
@@ -568,7 +606,7 @@ def on_header_rule_toggle(var_key):
         header_rule_vars["lower_var"].set(False)
 
     for row in row_widget_refs:
-        if not row["keep_var"].get():
+        if not row["keep_var"].get() or row[var_key].get() == new_val:
             continue
         row[var_key].set(new_val)
         if var_key == "lower_var" and new_val:
@@ -587,7 +625,10 @@ def clear_all_column_rules():
         if var_key in header_rule_vars:
             header_rule_vars[var_key].set(False)
     for row in row_widget_refs:
-        for var_key, _, _ in RULE_OPTIONS:
+        active_keys = [var_key for var_key, _, _ in RULE_OPTIONS if row[var_key].get()]
+        if not active_keys:
+            continue
+        for var_key in active_keys:
             row[var_key].set(False)
         _update_row_rules_button(row)
     refresh_steps_window()
@@ -596,9 +637,10 @@ def clear_all_column_rules():
 def build_column_rows(col_specs, display_info_map):
     global header_rules_mb, header_keep_var, header_keep_chk
 
+    row_widget_refs.clear()
     for widget in rows_frame.winfo_children():
         widget.destroy()
-    row_widget_refs.clear()
+        yield
     header_rule_vars.clear()
 
     rows_frame.grid_columnconfigure(3, weight=1)
@@ -754,8 +796,6 @@ def build_column_rows(col_specs, display_info_map):
             anchor="w",
             font=("Segoe UI", 11),
         )
-        rules_menu = _create_dark_menu(rules_mb)
-
         find_entry = ctk.CTkEntry(
             rows_frame,
             textvariable=find_var,
@@ -807,15 +847,7 @@ def build_column_rows(col_specs, display_info_map):
 
         keep_chk.configure(command=lambda r=row_item: on_row_keep_changed(r))
 
-        for var_key, label_text, _ in RULE_OPTIONS:
-            rules_menu.add_checkbutton(
-                label=label_text,
-                variable=row_item[var_key],
-                command=lambda r=row_item, vk=var_key: on_row_rule_changed(r, vk),
-            )
-        rules_menu.add_separator()
-        rules_menu.add_command(label="Clear all", command=lambda r=row_item: clear_row_rules(r))
-        rules_mb.configure(command=lambda b=rules_mb, m=rules_menu: _open_button_menu(b, m))
+        rules_mb.configure(command=lambda r=row_item: _open_row_rules_menu(r))
 
         keep_chk.grid(row=idx, column=0, padx=(6, 4), pady=2, sticky="w")
         col_label.grid(row=idx, column=1, padx=4, pady=2, sticky="w")
@@ -826,13 +858,40 @@ def build_column_rows(col_specs, display_info_map):
         replace_entry.grid(row=idx, column=6, padx=4, pady=2, sticky="w")
 
         row_widget_refs.append(row_item)
+        yield
 
-    rows_frame.update_idletasks()
-    rows_frame._parent_canvas.configure(scrollregion=rows_frame._parent_canvas.bbox("all"))
     rows_frame._parent_canvas.yview_moveto(0)
 
 
+def _open_row_rules_menu(row):
+    if is_busy:
+        return
+    button = row["rules_mb"]
+    menu = row.get("rules_menu")
+    if menu is None:
+        menu = _create_dark_menu(button)
+        for var_key, label_text, _ in RULE_OPTIONS:
+            menu.add_checkbutton(
+                label=label_text, variable=row[var_key],
+                command=lambda key=var_key: on_row_rule_changed(row, key),
+            )
+        menu.add_separator()
+        menu.add_command(label="Clear all", command=lambda: clear_row_rules(row))
+        row["rules_menu"] = menu
+    _open_button_menu(button, menu)
+
+
 def refresh_steps_window():
+    global steps_job
+    if steps_job is None:
+        steps_job = root.after_idle(_update_steps_window)
+
+
+def _update_steps_window(*, show_text=False):
+    global steps_job, displayed_steps
+    if steps_job is not None:
+        root.after_cancel(steps_job)
+        steps_job = None
     count, steps = cleaning_rules.build_cleaning_steps_list(
         selected_source,
         row_widget_refs,
@@ -845,22 +904,23 @@ def refresh_steps_window():
         export_limit_value=export_limit_val_var.get(),
         output_format=out_format_var.get(),
     )
-    if count > 0:
-        steps_toggle_btn.configure(text=f"Cleaning Steps ({count})")
-    else:
-        steps_toggle_btn.configure(text="Cleaning Steps")
+    label = f"Cleaning Steps ({count})" if count else "Cleaning Steps"
+    if label != steps_toggle_btn.cget("text"):
+        steps_toggle_btn.configure(text=label)
 
-    if not steps_window.winfo_exists():
+    if not (show_text or steps_window_visible) or not steps_window.winfo_exists():
         return
 
-    steps_text.configure(state="normal")
-    steps_text.delete("1.0", "end")
-    if not steps:
-        steps_text.insert("end", "Open a Parquet or CSV file to view the ordered cleaning steps.")
-    else:
-        for idx, desc in enumerate(steps, start=1):
-            steps_text.insert("end", f"{idx}. {desc}\n")
-    steps_text.configure(state="disabled")
+    text = (
+        "".join(f"{idx}. {desc}\n" for idx, desc in enumerate(steps, start=1))
+        if steps else "Open a Parquet or CSV file to view the ordered cleaning steps."
+    )
+    if text != displayed_steps:
+        steps_text.configure(state="normal")
+        steps_text.delete("1.0", "end")
+        steps_text.insert("end", text)
+        steps_text.configure(state="disabled")
+        displayed_steps = text
 
 
 def toggle_steps_window():
@@ -868,7 +928,7 @@ def toggle_steps_window():
     if steps_window_visible and steps_window.winfo_exists():
         hide_steps_window()
     else:
-        refresh_steps_window()
+        _update_steps_window(show_text=True)
         steps_window.deiconify()
         steps_window.lift()
         steps_window.focus()
@@ -901,7 +961,6 @@ def run_preview():
 
     try:
         full_sql = build_cleaning_sql()
-        kept_cols = [r["col"] for r in row_widget_refs if r["keep_var"].get()]
     except Exception as e:
         messagebox.showwarning("Invalid Cleaning Configuration", str(e))
         return
@@ -918,9 +977,8 @@ def run_preview():
         target=cleaning_workers.preview_worker,
         args=(
             full_sql,
-            kept_cols,
             include_unique,
-            partial(root.after, 0, _on_preview_done),
+            partial(root.after, 0, _display_worker_result, _on_preview_done),
             partial(root.after, 0, _on_worker_error),
         ),
         daemon=True,
@@ -929,11 +987,10 @@ def run_preview():
 
 def _on_preview_done(clean_table, col_preview_stats, after_rows, null_total, elapsed):
     global is_busy
+    yield from render_preview(clean_table, col_preview_stats)
     is_busy = False
     set_controls_state("normal")
     _set_upload_and_cancel_busy(False)
-
-    render_preview(clean_table, col_preview_stats)
 
     removed_total = max(0, total_source_rows - after_rows)
     preview_info_label.configure(
@@ -1102,7 +1159,7 @@ def build_cleaning_sql():
 
 
 def render_preview(arrow_table, col_preview_stats):
-    preview_table.render_treeview(
+    return preview_table.render_treeview(
         preview_tree,
         arrow_table,
         col_preview_stats,

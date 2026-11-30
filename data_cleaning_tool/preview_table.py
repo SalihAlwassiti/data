@@ -5,8 +5,7 @@ else:
 
 
 def clear_treeview(tree):
-    for item in tree.get_children():
-        tree.delete(item)
+    tree.delete(*tree.get_children())
     tree["columns"] = ()
 
 
@@ -113,6 +112,10 @@ def render_treeview(
         tree, header_canvas, cols, stats_by_column or {}, header_bold_font, stat_font, stat_bold_font
     )
 
-    py_cols = [arrow_table.column(i).to_pylist() for i in range(arrow_table.num_columns)]
+    py_cols = []
+    for column in arrow_table.columns:
+        py_cols.append(column.to_pylist())
+        yield
     for row_vals in zip(*py_cols):
         tree.insert("", "end", values=[format_preview_cell(v) for v in row_vals])
+        yield

@@ -10,7 +10,7 @@ if __package__:
     from .duckdb_queries import (
         build_null_sum_expr,
         classify_data_type,
-        compute_column_preview_stats,
+        compute_preview_summary,
         fetch_arrow_compat,
         get_pyarrow_parquet_schema_map,
         is_numeric_category,
@@ -22,7 +22,7 @@ else:
     from duckdb_queries import (
         build_null_sum_expr,
         classify_data_type,
-        compute_column_preview_stats,
+        compute_preview_summary,
         fetch_arrow_compat,
         get_pyarrow_parquet_schema_map,
         is_numeric_category,
@@ -71,16 +71,8 @@ def load_source_worker(source_path, rel_sql, report_finished, report_error):
                 }
             )
 
-        null_sum_expr = " + ".join(
-            f"(CASE WHEN {quote_ident(spec['col'])} IS NULL THEN 1 ELSE 0 END)" for spec in col_specs
-        )
-
-        # Compute row count, total NULLs, and full-dataset numeric stats (avg, median, min, max) in one scan
         numeric_cols = []
-        stat_select_parts = [
-            "COUNT(*)",
-            f"COALESCE(SUM({null_sum_expr}), 0)",
-        ]
+        numeric_aggregates = []
         for spec in col_specs:
             col_name = spec["col"]
             cat = spec["category"]
@@ -88,7 +80,7 @@ def load_source_worker(source_path, rel_sql, report_finished, report_error):
                 numeric_cols.append(col_name)
                 q_col = quote_ident(col_name)
                 safe_expr = f"CASE WHEN isnan({q_col}) THEN NULL ELSE {q_col} END" if cat == "float" else q_col
-                stat_select_parts.extend(
+                numeric_aggregates.extend(
                     [
                         f"AVG({safe_expr})",
                         f"MEDIAN({safe_expr})",
@@ -97,24 +89,20 @@ def load_source_worker(source_path, rel_sql, report_finished, report_error):
                     ]
                 )
 
-        agg_row = con.execute(f"SELECT {', '.join(stat_select_parts)} FROM {rel_sql}").fetchall()[0]
-        total_rows = agg_row[0]
-        total_nulls = agg_row[1]
+        col_cat_pairs = [(spec["col"], spec["category"]) for spec in col_specs]
+        total_rows, total_nulls, col_preview_stats, numeric_results = compute_preview_summary(
+            con, rel_sql, col_cat_pairs, extra_aggregates=numeric_aggregates
+        )
 
         numeric_stats_map = {}
-        offset = 2
-        for col_name in numeric_cols:
-            avg_v, med_v, min_v, max_v = agg_row[offset : offset + 4]
-            offset += 4
+        for offset, col_name in enumerate(numeric_cols):
+            avg_v, med_v, min_v, max_v = numeric_results[4 * offset : 4 * offset + 4]
             numeric_stats_map[col_name] = (
                 f"Avg: {format_numeric_stat(avg_v)} | "
                 f"Med: {format_numeric_stat(med_v)} | "
                 f"Min: {format_numeric_stat(min_v)} | "
                 f"Max: {format_numeric_stat(max_v)}"
             )
-
-        col_cat_pairs = [(spec["col"], spec["category"]) for spec in col_specs]
-        col_preview_stats = compute_column_preview_stats(con, rel_sql, col_cat_pairs, include_unique=False)
 
         sample_table = fetch_arrow_compat(con, f"SELECT * FROM {rel_sql} LIMIT {PREVIEW_ROW_LIMIT}")
         elapsed = time.perf_counter() - start
@@ -142,7 +130,7 @@ def load_source_worker(source_path, rel_sql, report_finished, report_error):
                 pass
 
 
-def preview_worker(full_sql, kept_cols, include_unique, report_finished, report_error):
+def preview_worker(full_sql, include_unique, report_finished, report_error):
     global active_duckdb_con
     con = None
     start = time.perf_counter()
@@ -157,17 +145,12 @@ def preview_worker(full_sql, kept_cols, include_unique, report_finished, report_
 
         post_desc = con.execute("DESCRIBE __duckclean_preview_tmp").fetchall()
         post_col_cat_pairs = [(d[0], classify_data_type(d[1])) for d in post_desc]
-        col_preview_stats = compute_column_preview_stats(
+        after_rows, null_total, col_preview_stats, _ = compute_preview_summary(
             con,
             "__duckclean_preview_tmp",
             post_col_cat_pairs,
             include_unique=include_unique,
         )
-
-        null_sum_expr = build_null_sum_expr(kept_cols)
-        after_rows, null_total = con.execute(
-            f"SELECT COUNT(*), COALESCE(SUM({null_sum_expr}), 0) FROM __duckclean_preview_tmp"
-        ).fetchall()[0]
 
         elapsed = time.perf_counter() - start
         report_finished(clean_table, col_preview_stats, after_rows, null_total, elapsed)
