@@ -8,13 +8,15 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 if __package__:
-    from .column_types import BEST_DATA_TYPES, infer_optimal_pyarrow_type
-    from .csv_preview import inspect_first_csv
+    from .column_types import BEST_DATA_TYPES, column_options_kind, infer_column_type, parse_column_conversion
+    from .data_sources import ARCHIVE_EXTENSIONS, DATA_EXTENSIONS
     from .parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path
+    from .tabular_reader import inspect_source, suggest_float_types
 else:
-    from column_types import BEST_DATA_TYPES, infer_optimal_pyarrow_type
-    from csv_preview import inspect_first_csv
+    from column_types import BEST_DATA_TYPES, column_options_kind, infer_column_type, parse_column_conversion
+    from data_sources import ARCHIVE_EXTENSIONS, DATA_EXTENSIONS
     from parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path
+    from tabular_reader import inspect_source, suggest_float_types
 
 
 try:
@@ -32,6 +34,12 @@ DELIMITER_OPTIONS = [
     "\\t (Tab)",
     "| (Pipe)",
 ]
+SUGGESTION_SCAN_LIMITS = {
+    "1,000": 1_000,
+    "100,000": 100_000,
+    "10,000,000": 10_000_000,
+    "Full scan": None,
+}
 
 # Dark Mode Palette (aligned with data_cleaning_tool)
 BG_WINDOW = "#242424"
@@ -63,6 +71,21 @@ STATUS_OK = "#34d399"
 STATUS_ERR = "#f87171"
 
 MENU_BG = "#2b2d30"
+
+COLUMN_LAYOUT = (
+    ("Order", 54),
+    ("Keep", 42),
+    ("Column", 155),
+    ("Sample Values", 210),
+    ("Data Type", 182),
+    ("New Name (blank = keep)", 160),
+)
+OPTION_PLACEHOLDERS = {
+    "date": "%d/%m/%Y",
+    "timestamp": "%d/%m/%Y | UTC+03:00",
+    "decimal": "(precision, scale)",
+}
+OPTION_WIDTH = 166
 
 selected_source = None
 sampled_df = None
@@ -126,21 +149,18 @@ def _set_entry_state(entry, state):
         )
 
 
-def _set_row_keep_visuals(row, keep_state, allow_edit=True):
-    if keep_state:
-        row["col_label"].configure(text_color=TEXT_PRIMARY)
-        row["sample_label"].configure(text_color=TEXT_SECONDARY)
-        if allow_edit:
-            _set_entry_state(row["rename_entry"], "normal")
-            row["type_combo"].configure(state="normal")
-        else:
-            _set_entry_state(row["rename_entry"], "disabled")
-            row["type_combo"].configure(state="disabled")
-    else:
-        row["col_label"].configure(text_color=TEXT_MUTED)
-        row["sample_label"].configure(text_color=TEXT_DISABLED_DIM)
-        _set_entry_state(row["rename_entry"], "disabled")
-        row["type_combo"].configure(state="disabled")
+def _set_row_edit_state(row, state):
+    _set_entry_state(row["rename_entry"], state)
+    if row["type_combo"].cget("state") != state:
+        row["type_combo"].configure(state=state)
+    if row["option_entry"] is not None:
+        _set_entry_state(row["option_entry"], state)
+
+
+def _set_row_keep_visuals(row, keep_state):
+    row["col_label"].configure(text_color=TEXT_PRIMARY if keep_state else TEXT_MUTED)
+    row["sample_label"].configure(text_color=TEXT_SECONDARY if keep_state else TEXT_DISABLED_DIM)
+    _set_row_edit_state(row, "normal" if keep_state else "disabled")
 
 
 def format_sample_preview(series, max_items=3, max_total_len=34):
@@ -170,27 +190,28 @@ def load_source(source_path):
     global is_loading
     if is_converting or is_loading:
         return
+    source_path = os.fspath(source_path)
     delimiter_choice = delimiter_var.get()
     previous_status = (status_label.cget("text"), status_label.cget("text_color"))
     is_loading = True
     _set_source_controls("disabled")
     set_controls_state("disabled")
-    status_label.configure(text="Inspecting CSV source...", text_color=STATUS_INFO)
+    status_label.configure(text="Inspecting source...", text_color=STATUS_INFO)
     result = SimpleQueue()
 
-    def inspect_source():
+    def read_source():
         try:
             if not os.path.exists(source_path):
                 result.put((None, ("Not Found", f"Path does not exist:\n{source_path}")))
                 return
-            cols, sample, resolved_delim = inspect_first_csv(source_path, delimiter_choice)
+            cols, sample, resolved_delim = inspect_source(source_path, delimiter_choice)
             if not cols:
-                result.put((None, ("No CSVs Found", "No valid CSV files were found in the selected file or folder.")))
+                result.put((None, ("No Data Found", "No supported data files with columns were found in the selected source.")))
                 return
             details = []
             for col in cols:
                 series = sample[col] if sample is not None else None
-                details.append((col, format_sample_preview(series), infer_optimal_pyarrow_type(series)))
+                details.append((col, format_sample_preview(series), infer_column_type(series)))
             result.put(((details, sample, resolved_delim, os.path.isdir(source_path)), None))
         except Exception as exc:
             result.put((None, ("Read Error", f"Could not read source:\n{exc}")))
@@ -208,7 +229,7 @@ def load_source(source_path):
         else:
             run_ui_batches(_show_source(source_path, *data))
 
-    threading.Thread(target=inspect_source, daemon=True).start()
+    threading.Thread(target=read_source, daemon=True).start()
     root.after(20, finish_inspection)
 
 
@@ -231,11 +252,11 @@ def _show_source(source_path, column_details, sample, resolved_delim, is_folder)
     search_var.set("")
     yield from build_column_rows(column_details)
     _finish_loading(update_rows=False)
-    delim_display = "\\t" if resolved_delim == "\t" else resolved_delim
-    status_label.configure(
-        text=f"Loaded {len(column_details)} columns (delimiter: '{delim_display}').",
-        text_color=TEXT_SECONDARY,
-    )
+    status = f"Loaded {len(column_details)} columns"
+    if resolved_delim is not None:
+        delim_display = "\\t" if resolved_delim == "\t" else resolved_delim
+        status += f" (delimiter: '{delim_display}')"
+    status_label.configure(text=f"{status}.", text_color=TEXT_SECONDARY)
 
 
 def _set_source_controls(state):
@@ -253,7 +274,9 @@ def _finish_loading(*, update_rows=True):
 
 
 def on_delimiter_change(event=None):
-    if selected_source and not is_converting:
+    if selected_source and not is_converting and (
+        os.path.isdir(selected_source) or selected_source.lower().endswith((".csv", *ARCHIVE_EXTENSIONS))
+    ):
         load_source(selected_source)
 
 
@@ -270,10 +293,12 @@ def upload_file():
     if is_converting:
         return
     file_path = filedialog.askopenfilename(
-        title="Select a CSV, TAR.GZ, or ZIP file",
+        title="Select a data file or archive",
         filetypes=[
-            ("Supported Data Files", "*.csv *.tar.gz *.tgz *.zip"),
+            ("Supported Data Files", " ".join(f"*{extension}" for extension in (*DATA_EXTENSIONS, *ARCHIVE_EXTENSIONS))),
             ("CSV Files", "*.csv"),
+            ("Parquet Files", "*.parquet"),
+            ("Excel Workbooks", "*.xlsx"),
             ("TAR.GZ Archives", "*.tar.gz *.tgz"),
             ("ZIP Archives", "*.zip"),
             ("All Files", "*.*"),
@@ -302,8 +327,10 @@ def set_controls_state(state, *, update_rows=True):
     _set_button_state(select_all_btn, state)
     _set_button_state(deselect_all_btn, state)
     _set_button_state(suggest_btn, state)
+    suggestion_scan_menu.configure(state=state)
     _set_entry_state(search_entry, state)
     _set_button_state(clear_search_btn, state)
+    coerce_invalid_toggle.configure(state=state)
 
     row_state_job = job = object()
     if not update_rows:
@@ -314,16 +341,12 @@ def set_controls_state(state, *, update_rows=True):
             if row["keep_chk"].cget("state") == state:
                 continue
             row["keep_chk"].configure(state=state)
+            _set_entry_state(row["order_entry"], state)
             if state == "normal":
                 _set_row_keep_visuals(row, row["keep_var"].get())
             else:
-                _set_button_state(row["up_btn"], "disabled")
-                _set_button_state(row["down_btn"], "disabled")
-                _set_entry_state(row["rename_entry"], "disabled")
-                row["type_combo"].configure(state="disabled")
+                _set_row_edit_state(row, "disabled")
             yield
-        if state == "normal":
-            render_visible_rows(reset_scroll=False)
 
     run_ui_batches(update_row_controls(), lambda: row_state_job is job)
 
@@ -338,16 +361,70 @@ def set_all_keep(keep_state):
 
 
 def suggest_types():
-    """Explicit user action: infer compact narrow widths (uint8, int16, category) from the sample."""
-    if sampled_df is None or is_converting or is_loading:
+    """Check numeric candidates against the input before applying the suggestions."""
+    global is_loading
+    if not selected_source or is_converting or is_loading:
         return
-    for row in row_widget_refs:
-        col = row["col"]
-        if col in sampled_df.columns:
-            suggested = infer_optimal_pyarrow_type(sampled_df[col], allow_narrow=True)
-            row["last_valid_type"] = suggested
-            if row["type_combo"].get() != suggested:
-                row["type_combo"].set(suggested)
+
+    suggestions = {
+        row["col"]: row["suggestion"].narrow_type or row["suggestion"].data_type
+        for row in row_widget_refs
+    }
+    numeric = {name: dtype for name, dtype in suggestions.items() if dtype.startswith(("int", "uint", "float"))}
+
+    def apply(updates):
+        for row in row_widget_refs:
+            name = row["col"]
+            _set_column_type(row, updates.get(name, suggestions[name]))
+
+    if not numeric:
+        apply({})
+        return
+
+    source_path = selected_source
+    use_pyarrow = use_pyarrow_engine_var.get()
+    delimiter = delimiter_var.get()
+    scan_choice = suggestion_scan_var.get()
+    row_limit = SUGGESTION_SCAN_LIMITS[scan_choice]
+    previous_status = (status_label.cget("text"), status_label.cget("text_color"))
+    result = SimpleQueue()
+    is_loading = True
+    cancel_event.clear()
+    _set_source_controls("disabled")
+    set_controls_state("disabled")
+    _set_cancel_state(True)
+    status = f"Checking up to {scan_choice} rows for type suggestions..." if row_limit else "Running full type scan..."
+    status_label.configure(text=status, text_color=STATUS_INFO)
+
+    def scan():
+        try:
+            updates = suggest_float_types(
+                source_path, numeric, use_pyarrow, delimiter, cancel_event, row_limit=row_limit,
+            )
+            result.put((updates, None))
+        except Exception as exc:
+            result.put((None, str(exc)))
+
+    def finish_scan():
+        try:
+            updates, error = result.get_nowait()
+        except Empty:
+            root.after(20, finish_scan)
+            return
+
+        _finish_loading()
+        _set_cancel_state(False)
+        if cancel_event.is_set():
+            status_label.configure(text="Type suggestions cancelled.", text_color=TEXT_SECONDARY)
+        elif error is not None:
+            status_label.configure(text=previous_status[0], text_color=previous_status[1])
+            messagebox.showerror("Could Not Suggest Types", error)
+        else:
+            apply(updates)
+            status_label.configure(text="Suggested types applied.", text_color=STATUS_OK)
+
+    threading.Thread(target=scan, daemon=True).start()
+    root.after(20, finish_scan)
 
 
 def clear_search():
@@ -365,25 +442,33 @@ def _row_matches_query(row, query):
     return query in row["col"].lower() or (new_name and query in new_name) or (sample_text and query in sample_text)
 
 
-def move_row(target_row, direction):
-    """Move a column up (-1) or down (+1) in the output schema order."""
+def commit_row_order(row):
+    """Insert the edited row at its requested 1-based position in the full schema."""
     if is_converting or is_loading:
         return
-    query = search_var.get().strip().lower()
-    visible_rows = [r for r in row_widget_refs if _row_matches_query(r, query)]
-    if target_row not in visible_rows:
-        return
+    previous = row["position"]
+    try:
+        requested = int(row["order_var"].get().strip())
+    except ValueError:
+        requested = previous
+    if not 1 <= requested <= len(row_widget_refs):
+        requested = previous
 
-    vis_idx = visible_rows.index(target_row)
-    swap_vis_idx = vis_idx + direction
-    if not (0 <= swap_vis_idx < len(visible_rows)):
-        return
+    if requested != previous:
+        row_widget_refs.insert(requested - 1, row_widget_refs.pop(previous - 1))
+        start, stop = sorted((requested, previous))
+        for position in range(start, stop + 1):
+            moved = row_widget_refs[position - 1]
+            moved["position"] = position
+            moved["order_var"].set(str(position))
+        render_visible_rows(reset_scroll=False)
+    elif row["order_var"].get() != str(previous):
+        row["order_var"].set(str(previous))
 
-    idx_a = row_widget_refs.index(visible_rows[vis_idx])
-    idx_b = row_widget_refs.index(visible_rows[swap_vis_idx])
-    row_widget_refs[idx_a], row_widget_refs[idx_b] = row_widget_refs[idx_b], row_widget_refs[idx_a]
 
-    render_visible_rows(reset_scroll=False)
+def _return_order(row):
+    commit_row_order(row)
+    return "break"
 
 
 def _place_column_row(row, grid_row):
@@ -391,15 +476,9 @@ def _place_column_row(row, grid_row):
         return
     row["grid_row"] = grid_row
     if grid_row is None:
-        for key in ("order_frame", "keep_chk", "col_label", "sample_label", "rename_entry", "type_combo"):
-            row[key].grid_remove()
-        return
-    row["order_frame"].grid(row=grid_row, column=0, padx=(4, 4), pady=2)
-    row["keep_chk"].grid(row=grid_row, column=1, padx=(4, 4), pady=3)
-    row["col_label"].grid(row=grid_row, column=2, padx=6, pady=3, sticky="w")
-    row["sample_label"].grid(row=grid_row, column=3, padx=6, pady=3, sticky="ew")
-    row["rename_entry"].grid(row=grid_row, column=4, padx=6, pady=3, sticky="w")
-    row["type_combo"].grid(row=grid_row, column=5, padx=6, pady=3, sticky="w")
+        row["frame"].grid_remove()
+    else:
+        row["frame"].grid(row=grid_row, column=0, sticky="ew")
 
 
 def render_visible_rows(reset_scroll=True):
@@ -423,14 +502,13 @@ def render_visible_rows(reset_scroll=True):
     total_visible = len(visible_rows)
     for idx, row in enumerate(visible_rows):
         _place_column_row(row, idx + 1)
-        _set_button_state(row["up_btn"], "disabled" if is_converting or idx == 0 else "normal")
-        _set_button_state(row["down_btn"], "disabled" if is_converting or idx == total_visible - 1 else "normal")
 
     total_count = len(row_widget_refs)
     if query:
         search_count_label.configure(text=f"Showing {total_visible} of {total_count} columns")
     else:
         search_count_label.configure(text=f"{total_count} columns")
+    rows_frame.refresh_width()
     if reset_scroll:
         rows_frame._parent_canvas.yview_moveto(0)
 
@@ -456,179 +534,147 @@ class DataTypeMenu(ctk.CTkOptionMenu):
         super()._open_dropdown_menu()
 
 
+def _column_row_frame():
+    frame = ctk.CTkFrame(rows_frame, fg_color="transparent")
+    for column, (_, width) in enumerate(COLUMN_LAYOUT):
+        pad = 8 if column < 2 else 12
+        frame.grid_columnconfigure(column, minsize=round(frame._apply_widget_scaling(width + pad)))
+    frame.grid_columnconfigure(len(COLUMN_LAYOUT) + 1, weight=1)
+    return frame
+
+
+def _grid_cell(widget, column, *, header=False):
+    widget.grid(
+        row=0, column=column, padx=4 if column < 2 else 6,
+        pady=(2, 6) if header else 3, sticky="" if column < 2 else "w",
+    )
+
+
+def _preview_entry(frame, width, **kwargs):
+    entry = ctk.CTkEntry(
+        frame, width=width, height=24, font=("Consolas", 11),
+        corner_radius=5, border_width=1, fg_color=BG_INPUT, border_color=BORDER_INPUT,
+        text_color=TEXT_PRIMARY, **kwargs,
+    )
+    entry.bind("<FocusIn>", lambda _event: rows_frame.reveal(entry))
+    return entry
+
+
+def _set_column_type(row, data_type):
+    combo = row["type_combo"]
+    if data_type not in BEST_DATA_TYPES or data_type.startswith("---"):
+        combo.set(row["data_type"])
+        return
+    if combo.get() != data_type:
+        combo.set(data_type)
+    row["data_type"] = data_type
+
+    kind = column_options_kind(data_type)
+    previous_kind = row["option_kind"]
+    if kind == previous_kind:
+        return
+    entry = row["option_entry"]
+    if previous_kind is not None:
+        row["options"][previous_kind] = entry.get()
+    row["option_kind"] = kind
+    if kind is None:
+        entry.grid_remove()
+    else:
+        placeholder = OPTION_PLACEHOLDERS[kind]
+        if entry is None:
+            entry = _preview_entry(
+                row["frame"], OPTION_WIDTH, placeholder_text=placeholder, placeholder_text_color=TEXT_SECONDARY,
+            )
+            row["option_entry"] = entry
+        else:
+            _set_entry_state(entry, "normal")
+            entry.delete(0, "end")
+            entry.configure(placeholder_text=placeholder)
+        if row["options"].get(kind):
+            entry.insert(0, row["options"][kind])
+        _grid_cell(entry, len(COLUMN_LAYOUT))
+        _set_entry_state(entry, "normal" if row["keep_var"].get() and not is_converting else "disabled")
+    rows_frame.refresh_width()
+    if kind is not None and not is_loading:
+        rows_frame.reveal(entry)
+
+
 def build_column_rows(column_details):
     row_widget_refs.clear()
     for widget in rows_frame.winfo_children():
         widget.destroy()
         yield
 
-    rows_frame.grid_columnconfigure(3, weight=1)
+    rows_frame.grid_columnconfigure(0, weight=1)
+    header = _column_row_frame()
+    header.grid(row=0, column=0, sticky="ew")
+    for column, (label, width) in enumerate(COLUMN_LAYOUT):
+        widget = ctk.CTkLabel(
+            header, text=label, width=width, height=24,
+            font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY,
+            anchor="center" if column < 2 else "w",
+        )
+        _grid_cell(widget, column, header=True)
 
-    ctk.CTkLabel(
-        rows_frame, text="Order", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=54, height=24, anchor="center"
-    ).grid(row=0, column=0, padx=(4, 4), pady=(2, 6))
-    ctk.CTkLabel(
-        rows_frame, text="Keep", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=42, height=24, anchor="center"
-    ).grid(row=0, column=1, padx=(4, 4), pady=(2, 6))
-    ctk.CTkLabel(
-        rows_frame, text="Column", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=155, height=24, anchor="w"
-    ).grid(row=0, column=2, padx=6, pady=(2, 6), sticky="w")
-    ctk.CTkLabel(
-        rows_frame, text="Sample Values", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=215, height=24, anchor="w"
-    ).grid(row=0, column=3, padx=6, pady=(2, 6), sticky="ew")
-    ctk.CTkLabel(
-        rows_frame,
-        text="New Name (blank = keep)",
-        font=("Segoe UI", 12, "bold"),
-        text_color=TEXT_PRIMARY,
-        width=165,
-        height=24,
-        anchor="w",
-    ).grid(row=0, column=4, padx=6, pady=(2, 6), sticky="w")
-    ctk.CTkLabel(
-        rows_frame, text="Data Type", font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY, width=190, height=24, anchor="w"
-    ).grid(row=0, column=5, padx=6, pady=(2, 6), sticky="w")
-
-    for index, (col, sample_text, initial_type) in enumerate(column_details, start=1):
+    for position, (column, sample_text, suggestion) in enumerate(column_details, start=1):
+        frame = _column_row_frame()
         keep_var = ctk.BooleanVar(value=True)
-
-        row_item = {
-            "col": col,
+        order_var = ctk.StringVar(value=str(position))
+        row = {
+            "frame": frame,
+            "col": column,
             "keep_var": keep_var,
             "sample_text": sample_text,
-            "last_valid_type": initial_type,
+            "suggestion": suggestion,
+            "data_type": suggestion.data_type,
+            "position": position,
+            "order_var": order_var,
             "grid_row": None,
+            "option_kind": None,
+            "option_entry": None,
+            "options": {column_options_kind(suggestion.data_type): suggestion.options} if suggestion.options else {},
         }
 
-        order_frame = ctk.CTkFrame(rows_frame, fg_color="transparent")
-        up_btn = ctk.CTkButton(
-            order_frame,
-            text="▲",
-            font=("Segoe UI", 10),
-            width=24,
-            height=22,
-            corner_radius=4,
-            border_width=1,
-            fg_color=BG_BUTTON,
-            hover_color=BG_BUTTON_HOVER,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-            text_color_disabled=TEXT_DISABLED_DIM,
-            command=lambda r=row_item: move_row(r, -1),
-        )
-        up_btn.pack(side="left", padx=(0, 2))
+        def toggle_keep(row=row):
+            if not is_converting:
+                _set_row_keep_visuals(row, row["keep_var"].get())
 
-        down_btn = ctk.CTkButton(
-            order_frame,
-            text="▼",
-            font=("Segoe UI", 10),
-            width=24,
-            height=22,
-            corner_radius=4,
-            border_width=1,
-            fg_color=BG_BUTTON,
-            hover_color=BG_BUTTON_HOVER,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-            text_color_disabled=TEXT_DISABLED_DIM,
-            command=lambda r=row_item: move_row(r, 1),
-        )
-        down_btn.pack(side="left")
-
-        short_col = (col[:20] + "…") if len(col) > 21 else col
-        col_label = ctk.CTkLabel(
-            rows_frame,
-            text=short_col,
-            font=("Segoe UI", 12),
-            width=155,
-            height=24,
-            anchor="w",
-            text_color=TEXT_PRIMARY,
-        )
-
-        sample_label = ctk.CTkLabel(
-            rows_frame,
-            text=sample_text,
-            font=("Consolas", 11),
-            width=215,
-            height=24,
-            anchor="w",
-            text_color=TEXT_SECONDARY,
-        )
-
-        rename_entry = ctk.CTkEntry(
-            rows_frame,
-            font=("Consolas", 11),
-            width=165,
-            height=24,
-            corner_radius=5,
-            border_width=1,
-            fg_color=BG_INPUT,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-        )
-
-        type_combo = DataTypeMenu(
-            rows_frame,
-            values=[""],
-            font=("Consolas", 11),
-            dropdown_font=("Consolas", 11),
-            width=190,
-            height=24,
-            corner_radius=5,
-            fg_color=BG_INPUT,
-            button_color=BG_BUTTON,
-            button_hover_color=BG_BUTTON_HOVER,
-            dropdown_fg_color=MENU_BG,
-            dropdown_hover_color=ACCENT_BLUE,
-            dropdown_text_color=TEXT_PRIMARY,
-            text_color=TEXT_PRIMARY,
-            text_color_disabled=TEXT_DISABLED_DIM,
-            dynamic_resizing=False,
-        )
-        type_combo.set(initial_type)
-
-        def on_combo_select(chosen, r=row_item, cb=type_combo):
-            chosen_clean = str(chosen).strip()
-            if not chosen_clean or chosen_clean.startswith("---"):
-                cb.set(r["last_valid_type"])
-            else:
-                r["last_valid_type"] = chosen_clean
-
-        type_combo.configure(command=on_combo_select)
-
-        def on_toggle(r=row_item):
-            if is_converting:
-                return
-            _set_row_keep_visuals(r, r["keep_var"].get(), allow_edit=True)
-
+        order_entry = _preview_entry(frame, COLUMN_LAYOUT[0][1], textvariable=order_var, justify="center")
+        order_entry.bind("<Return>", lambda _event, row=row: _return_order(row))
+        order_entry.bind("<FocusOut>", lambda _event, row=row: commit_row_order(row))
         keep_chk = ctk.CTkCheckBox(
-            rows_frame,
-            text="",
-            variable=keep_var,
-            width=24,
-            height=24,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=4,
-            border_width=2,
-            command=on_toggle,
+            frame, text="", variable=keep_var, width=24, height=24,
+            checkbox_width=18, checkbox_height=18, corner_radius=4, border_width=2, command=toggle_keep,
         )
+        short_column = (column[:20] + "\u2026") if len(column) > 21 else column
+        col_label = ctk.CTkLabel(
+            frame, text=short_column, width=COLUMN_LAYOUT[2][1], height=24,
+            font=("Segoe UI", 12), anchor="w", text_color=TEXT_PRIMARY,
+        )
+        sample_label = ctk.CTkLabel(
+            frame, text=sample_text, width=COLUMN_LAYOUT[3][1], height=24,
+            font=("Consolas", 11), anchor="w", text_color=TEXT_SECONDARY,
+        )
+        type_combo = DataTypeMenu(
+            frame, values=[""], width=COLUMN_LAYOUT[4][1], height=24,
+            font=("Consolas", 11), dropdown_font=("Consolas", 11),
+            corner_radius=5, fg_color=BG_INPUT, button_color=BG_BUTTON, button_hover_color=BG_BUTTON_HOVER,
+            dropdown_fg_color=MENU_BG, dropdown_hover_color=ACCENT_BLUE, dropdown_text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY, text_color_disabled=TEXT_DISABLED_DIM, dynamic_resizing=False,
+            command=lambda chosen, row=row: _set_column_type(row, chosen),
+        )
+        rename_entry = _preview_entry(frame, COLUMN_LAYOUT[5][1])
 
-        row_item.update(
-            {
-                "order_frame": order_frame,
-                "up_btn": up_btn,
-                "down_btn": down_btn,
-                "keep_chk": keep_chk,
-                "col_label": col_label,
-                "sample_label": sample_label,
-                "rename_entry": rename_entry,
-                "type_combo": type_combo,
-            }
+        row.update(
+            order_entry=order_entry, keep_chk=keep_chk, col_label=col_label, sample_label=sample_label,
+            type_combo=type_combo, rename_entry=rename_entry,
         )
-        row_widget_refs.append(row_item)
-        _place_column_row(row_item, index)
+        for grid_col, widget in enumerate((order_entry, keep_chk, col_label, sample_label, type_combo, rename_entry)):
+            _grid_cell(widget, grid_col)
+        _set_column_type(row, suggestion.data_type)
+
+        row_widget_refs.append(row)
+        _place_column_row(row, position)
         yield
 
     render_visible_rows(reset_scroll=True)
@@ -637,7 +683,7 @@ def build_column_rows(column_details):
 def update_progress_ui(files_done, rows_done, pct):
     progress_bar.set(max(0.0, min(1.0, pct / 100.0)))
     status_label.configure(
-        text=f"Streaming: {files_done:,} CSV(s) ({rows_done:,} rows) — {pct:.1f}%",
+        text=f"Streaming: {files_done:,} file(s) ({rows_done:,} rows) — {pct:.1f}%",
         text_color=STATUS_INFO,
     )
 
@@ -649,7 +695,7 @@ def start_conversion():
 
     included_cols = []
     rename_map = {}  # orig_col -> new_name
-    conversions = {}  # orig_col -> raw_type
+    conversions = {}
     seen_final_names = set()
 
     for row in row_widget_refs:
@@ -678,7 +724,12 @@ def start_conversion():
         included_cols.append(col)
         if new_name and new_name != col:
             rename_map[col] = new_name
-        conversions[col] = raw_type
+        option_entry = row["option_entry"] if row["option_kind"] is not None else None
+        try:
+            conversions[col] = parse_column_conversion(raw_type, option_entry.get() if option_entry else "")
+        except (ValueError, TypeError) as exc:
+            messagebox.showwarning("Invalid Column Settings", f"{final_name}: {exc}")
+            return
 
     if not included_cols:
         messagebox.showwarning("No Columns Selected", "Check at least one column to include in the Parquet file.")
@@ -692,15 +743,6 @@ def start_conversion():
         )
         if not overwrite:
             return
-        try:
-            with open(parquet_path, "ab"):
-                pass
-        except OSError as lock_err:
-            messagebox.showerror(
-                "File Locked",
-                f"Cannot write to '{os.path.basename(parquet_path)}' because it is locked or in use:\n{lock_err}",
-            )
-            return
 
     use_pyarrow_engine = use_pyarrow_engine_var.get()
     delimiter_choice = delimiter_var.get()
@@ -708,18 +750,9 @@ def start_conversion():
 
     is_converting = True
     cancel_event.clear()
-    _set_button_state(upload_btn, "disabled")
-    _set_button_state(folder_btn, "disabled")
-    delimiter_combo.configure(state="disabled")
-    pyarrow_engine_toggle.configure(state="disabled")
+    _set_source_controls("disabled")
     set_controls_state("disabled")
-    cancel_btn.configure(
-        state="normal",
-        fg_color=CANCEL_ACTIVE_BG,
-        hover_color=CANCEL_ACTIVE_HOVER,
-        border_color="#dc2626",
-        text_color="#ffffff",
-    )
+    _set_cancel_state(True)
 
     progress_bar.stop()
     progress_bar.configure(mode="determinate")
@@ -740,19 +773,24 @@ def start_conversion():
             partial(root.after, 0, update_progress_ui),
             partial(root.after, 0, finish_ui),
         ),
+        kwargs={"coerce_invalid": coerce_invalid_var.get(), "sample": sampled_df},
         daemon=True,
     ).start()
 
 
+def _set_cancel_state(active):
+    cancel_btn.configure(
+        state="normal" if active else "disabled",
+        fg_color=CANCEL_ACTIVE_BG if active else BG_DISABLED,
+        hover_color=CANCEL_ACTIVE_HOVER if active else BG_DISABLED,
+        border_color="#dc2626" if active else BORDER_DISABLED,
+        text_color="#ffffff" if active else TEXT_MUTED,
+    )
+
+
 def request_cancel():
     cancel_event.set()
-    cancel_btn.configure(
-        state="disabled",
-        fg_color=BG_DISABLED,
-        hover_color=BG_DISABLED,
-        border_color=BORDER_DISABLED,
-        text_color=TEXT_MUTED,
-    )
+    _set_cancel_state(False)
     status_label.configure(text="Cancelling after current chunk...", text_color=STATUS_ERR)
 
 
@@ -760,7 +798,7 @@ def on_window_close():
     if is_converting:
         confirm = messagebox.askyesno(
             "Conversion In Progress",
-            "A conversion is currently running. Closing now will cancel it and delete the incomplete Parquet file.\n\nExit anyway?",
+            "A conversion is currently running. Closing now will cancel it and discard the temporary output.\n\nExit anyway?",
         )
         if not confirm:
             return
@@ -777,24 +815,15 @@ def _wait_and_destroy():
         root.destroy()
 
 
-def finish_ui(message, is_error=False):
+def finish_ui(message, is_error=False, null_counts=None):
     global is_converting
     is_converting = False
     if not root.winfo_exists():
         return
 
-    _set_button_state(upload_btn, "normal")
-    _set_button_state(folder_btn, "normal")
-    delimiter_combo.configure(state="normal")
-    pyarrow_engine_toggle.configure(state="normal")
+    _set_source_controls("normal")
     set_controls_state("normal")
-    cancel_btn.configure(
-        state="disabled",
-        fg_color=BG_DISABLED,
-        hover_color=BG_DISABLED,
-        border_color=BORDER_DISABLED,
-        text_color=TEXT_MUTED,
-    )
+    _set_cancel_state(False)
 
     progress_bar.stop()
     progress_bar.configure(mode="determinate")
@@ -802,6 +831,30 @@ def finish_ui(message, is_error=False):
     status_label.configure(text=message, text_color=STATUS_ERR if is_error else STATUS_OK)
     if is_error and message != "Conversion cancelled.":
         messagebox.showerror("Conversion Failed", message)
+    elif not is_error and null_counts is not None:
+        show_null_summary(null_counts)
+
+
+def show_null_summary(null_counts):
+    affected = [f"{name}: {count:,}" for name, count in null_counts.items() if count]
+    if not affected:
+        messagebox.showinfo("Invalid Values Converted to Null", "No new null values were added.")
+        return
+
+    summary = f"New null values added: {sum(null_counts.values()):,}\n\n" + "\n".join(affected)
+    if len(affected) < 16:
+        messagebox.showinfo("Invalid Values Converted to Null", summary)
+        return
+
+    window = ctk.CTkToplevel(root)
+    window.title("Invalid Values Converted to Null")
+    window.geometry("470x400")
+    window.transient(root)
+    report = ctk.CTkTextbox(window, wrap="word")
+    report.pack(fill="both", expand=True, padx=12, pady=12)
+    report.insert("1.0", summary)
+    report.configure(state="disabled")
+    ctk.CTkButton(window, text="Close", command=window.destroy).pack(pady=(0, 12))
 
 
 # --- CustomTkinter Dark Mode Setup & Desktop Window ---
@@ -884,9 +937,9 @@ pyarrow_engine_toggle = ctk.CTkCheckBox(
 pyarrow_engine_toggle.pack(side="right")
 
 prompt_hint = (
-    "Drag & drop or select a .csv, .tar.gz, .zip, or folder"
+    "Drag & drop or select a CSV, Parquet, XLSX, archive, or folder"
     if HAS_DND
-    else "Select a .csv, .tar.gz, .zip, or folder"
+    else "Select a CSV, Parquet, XLSX, archive, or folder"
 )
 file_label = ctk.CTkLabel(
     top_frame,
@@ -954,6 +1007,33 @@ suggest_btn = ctk.CTkButton(
     command=suggest_types,
 )
 suggest_btn.pack(side="left")
+
+ctk.CTkLabel(
+    toolbar_frame, text="Scan rows", font=("Segoe UI", 11), text_color=TEXT_PRIMARY,
+).pack(side="left", padx=(12, 6))
+
+suggestion_scan_var = ctk.StringVar(value="1,000")
+suggestion_scan_menu = ctk.CTkOptionMenu(
+    toolbar_frame,
+    variable=suggestion_scan_var,
+    values=list(SUGGESTION_SCAN_LIMITS),
+    font=("Segoe UI", 11),
+    dropdown_font=("Segoe UI", 11),
+    width=110,
+    height=26,
+    corner_radius=6,
+    fg_color=BG_INPUT,
+    button_color=BG_BUTTON,
+    button_hover_color=BG_BUTTON_HOVER,
+    dropdown_fg_color=MENU_BG,
+    dropdown_hover_color=ACCENT_BLUE,
+    dropdown_text_color=TEXT_PRIMARY,
+    text_color=TEXT_PRIMARY,
+    text_color_disabled=TEXT_MUTED,
+    dynamic_resizing=False,
+    state="disabled",
+)
+suggestion_scan_menu.pack(side="left")
 
 delimiter_var = ctk.StringVar(value="Auto")
 delimiter_combo = ctk.CTkOptionMenu(
@@ -1040,6 +1120,14 @@ search_count_label = ctk.CTkLabel(
 )
 search_count_label.pack(side="left", padx=10)
 
+coerce_invalid_var = ctk.BooleanVar(value=False)
+coerce_invalid_toggle = ctk.CTkCheckBox(
+    search_frame, text="Convert invalid values to null", variable=coerce_invalid_var,
+    font=("Segoe UI", 11), height=24, checkbox_width=18, checkbox_height=18, corner_radius=4,
+    border_width=2, text_color=TEXT_PRIMARY, text_color_disabled=TEXT_MUTED, state="disabled",
+)
+coerce_invalid_toggle.pack(side="right")
+
 # Scrollable column table
 table_container = ctk.CTkFrame(
     root,
@@ -1050,14 +1138,63 @@ table_container = ctk.CTkFrame(
 )
 table_container.pack(fill="both", expand=True, padx=20, pady=4)
 
-rows_frame = ctk.CTkScrollableFrame(
-    table_container,
-    fg_color=BG_CARD,
-    corner_radius=6,
-    scrollbar_fg_color=BG_CARD,
-    scrollbar_button_color="#4a4e54",
-    scrollbar_button_hover_color="#5e646c",
-)
+class ColumnTable(ctk.CTkScrollableFrame):
+    """Keep the optional rightmost fields reachable at narrow window sizes."""
+
+    def __init__(self, master):
+        super().__init__(
+            master, fg_color=BG_CARD, corner_radius=6, scrollbar_fg_color=BG_CARD,
+            scrollbar_button_color="#4a4e54", scrollbar_button_hover_color="#5e646c",
+        )
+        self._resize_job = None
+        self._horizontal_visible = False
+        self._horizontal = ctk.CTkScrollbar(
+            self._parent_frame, orientation="horizontal", command=self._parent_canvas.xview,
+            fg_color=BG_CARD, button_color="#4a4e54", button_hover_color="#5e646c",
+        )
+        self._parent_canvas.configure(xscrollcommand=self._update_horizontal_scrollbar)
+
+    def _update_horizontal_scrollbar(self, first, last):
+        visible = float(first) > 0 or float(last) < 1
+        if visible:
+            self._horizontal.set(first, last)
+        if visible != self._horizontal_visible:
+            self._horizontal_visible = visible
+            if visible:
+                self._horizontal.grid(row=2, column=0, sticky="ew", padx=6)
+            else:
+                self._horizontal.grid_remove()
+
+    def _fit_frame_dimensions_to_canvas(self, event=None):
+        canvas = self._parent_canvas
+        width = max(canvas.winfo_width(), self.winfo_reqwidth())
+        if canvas.itemcget(self._create_window_id, "width") != str(width):
+            canvas.itemconfigure(self._create_window_id, width=width)
+
+    def refresh_width(self):
+        if self._resize_job is None:
+            self._resize_job = self.after_idle(self._refresh_width)
+
+    def _refresh_width(self):
+        self._resize_job = None
+        self._fit_frame_dimensions_to_canvas()
+
+    def reveal(self, widget):
+        def scroll_to_widget():
+            if not widget.winfo_exists() or not widget.winfo_ismapped():
+                return
+            canvas = self._parent_canvas
+            left = widget.winfo_rootx() - canvas.winfo_rootx()
+            right = left + widget.winfo_width()
+            if left < 0 or right > canvas.winfo_width():
+                margin = 6
+                offset = left - margin if left < 0 else right - canvas.winfo_width() + margin
+                canvas.xview_moveto((canvas.canvasx(0) + offset) / self.winfo_width())
+
+        self.after_idle(scroll_to_widget)
+
+
+rows_frame = ColumnTable(table_container)
 rows_frame.pack(fill="both", expand=True, padx=4, pady=4)
 
 

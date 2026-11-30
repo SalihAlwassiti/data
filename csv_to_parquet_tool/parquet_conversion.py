@@ -1,19 +1,27 @@
+from collections import Counter
+from contextlib import closing, suppress
 import gc
 import os
+import tempfile
 import time
 
-import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 if __package__:
-    from .column_types import apply_conversions, normalize_arrow_table
-    from .csv_preview import inspect_first_csv, parse_delimiter_choice
-    from .csv_streams import BATCH_ROW_LIMIT, iter_csv_chunks, iter_csv_sources
+    from .column_types import (
+        build_converted_table, needs_timestamp_timezone, parse_column_conversion, resolve_timestamp_timezone,
+    )
+    from .csv_streams import BATCH_ROW_LIMIT
+    from .data_sources import iter_sources
+    from .tabular_reader import inspect_source, iter_data_chunks
 else:
-    from column_types import apply_conversions, normalize_arrow_table
-    from csv_preview import inspect_first_csv, parse_delimiter_choice
-    from csv_streams import BATCH_ROW_LIMIT, iter_csv_chunks, iter_csv_sources
+    from column_types import (
+        build_converted_table, needs_timestamp_timezone, parse_column_conversion, resolve_timestamp_timezone,
+    )
+    from csv_streams import BATCH_ROW_LIMIT
+    from data_sources import iter_sources
+    from tabular_reader import inspect_source, iter_data_chunks
 
 
 def format_bytes(num_bytes):
@@ -24,6 +32,13 @@ def format_bytes(num_bytes):
     return f"{num_bytes:.1f} TB"
 
 
+def format_size_summary(original_bytes, output_bytes):
+    if original_bytes <= 0:
+        return format_bytes(output_bytes)
+    ratio = 100 * output_bytes / original_bytes
+    return f"{format_bytes(original_bytes)} -> {format_bytes(output_bytes)}, {ratio:.1f}% of original size"
+
+
 def format_duration(seconds):
     if seconds < 60:
         return f"{seconds:.2f}s"
@@ -32,13 +47,15 @@ def format_duration(seconds):
 
 
 def get_output_parquet_path(source_path):
+    source_path = os.fspath(source_path)
     if os.path.isdir(source_path):
         return os.path.normpath(source_path) + ".parquet"
 
     lower = source_path.lower()
-    for ext in (".tar.gz", ".tgz", ".zip", ".csv"):
-        if lower.endswith(ext):
-            return source_path[: -len(ext)] + ".parquet"
+    if lower.endswith(".parquet"):
+        return os.path.splitext(source_path)[0] + "_converted.parquet"
+    if lower.endswith(".tar.gz"):
+        return source_path[:-len(".tar.gz")] + ".parquet"
     return os.path.splitext(source_path)[0] + ".parquet"
 
 
@@ -53,145 +70,132 @@ def convert_to_parquet_streaming(
     cancel_event,
     report_progress,
     report_finished,
+    *,
+    coerce_invalid=False,
+    sample=None,
 ):
     start_time = time.perf_counter()
-    included_set = set(included_cols)
-    renamed_conversions = {rename_map.get(k, k): v for k, v in conversions.items()}
-
-    resolved_delim = parse_delimiter_choice(delimiter_choice)
-    if resolved_delim is None:
-        _, _, resolved_delim = inspect_first_csv(source_path, "Auto")
-
+    final_names = [rename_map.get(col, col) for col in included_cols]
     writer = None
-    batch_dfs = []
+    temp_path = None
+    output_schema = None
+    batch_tables = []
     batch_rows = 0
     files_done = 0
     row_count = 0
     input_bytes = 0
     last_ui_update = 0.0
-    current_source_name = ""
+    last_pct = 0.0
+    null_counts = Counter()
 
     def flush_batch():
-        nonlocal writer, batch_dfs, batch_rows
-        if not batch_dfs:
+        nonlocal writer, temp_path, batch_rows
+        if not batch_tables:
             return
-
-        batch_df = pd.concat(batch_dfs, ignore_index=True) if len(batch_dfs) > 1 else batch_dfs[0]
-        batch_dfs.clear()
-        batch_rows = 0
-
-        if conversions:
-            apply_conversions(batch_df, conversions)
-
-        if rename_map:
-            batch_df.rename(columns=rename_map, inplace=True)
-
-        table = pa.Table.from_pandas(batch_df, preserve_index=False)
-        table = normalize_arrow_table(table, renamed_conversions)
-        del batch_df
 
         if writer is None:
-            writer = pq.ParquetWriter(parquet_path, table.schema, compression="zstd")
-        else:
-            try:
-                table = table.cast(writer.schema)
-            except Exception as cast_err:
-                raise ValueError(
-                    f"Schema mismatch near '{os.path.basename(current_source_name)}'. "
-                    f"Ensure Data Types match across files.\nDetails: {cast_err}"
-                ) from cast_err
+            directory = os.path.dirname(os.path.abspath(parquet_path))
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=".parquet-conversion-", suffix=".tmp", delete=False) as temp:
+                temp_path = temp.name
+            writer = pq.ParquetWriter(temp_path, output_schema, compression="zstd", version="2.6")
 
+        table = pa.concat_tables(batch_tables) if len(batch_tables) > 1 else batch_tables[0]
         writer.write_table(table)
-        del table
+        batch_tables.clear()
+        batch_rows = 0
 
+    def update_progress(source):
+        nonlocal last_ui_update, last_pct
+        now = time.perf_counter()
+        if now - last_ui_update >= 0.1:
+            last_pct = max(last_pct, source.progress())
+            report_progress(files_done, row_count, last_pct)
+            last_ui_update = now
+
+    message, is_error = "Conversion cancelled.", True
     try:
-        for source_name, stream, total_in_bytes, get_pct in iter_csv_sources(source_path, cancel_event):
-            if cancel_event.is_set():
-                break
+        if not cancel_event.is_set():
+            if os.path.exists(parquet_path) and os.path.samefile(source_path, parquet_path):
+                raise ValueError("The source file and the output file must be different.")
+            specs = {
+                col: parse_column_conversion(spec) if isinstance(spec, str) else spec
+                for col, spec in conversions.items()
+                if col in included_cols
+            }
+            if any(needs_timestamp_timezone(spec) for spec in specs.values()):
+                if sample is None:
+                    _, sample, _ = inspect_source(source_path, delimiter_choice)
+                specs = {
+                    col: resolve_timestamp_timezone(spec, sample[col] if sample is not None and col in sample else None)
+                    for col, spec in specs.items()
+                }
 
-            input_bytes = total_in_bytes
-            current_source_name = source_name
-            for chunk in iter_csv_chunks(
-                stream,
-                included_cols,
-                included_set,
-                conversions,
-                use_pyarrow_engine,
-                resolved_delim,
-                cancel_event,
-            ):
-                if cancel_event.is_set():
-                    break
-
-                if len(chunk) > 0:
-                    batch_dfs.append(chunk)
-                    batch_rows += len(chunk)
-                    row_count += len(chunk)
-
-                if batch_rows >= BATCH_ROW_LIMIT:
-                    flush_batch()
-
-                now = time.perf_counter()
-                if now - last_ui_update >= 0.1:
-                    report_progress(files_done, row_count, get_pct())
-                    last_ui_update = now
-
-            if not cancel_event.is_set():
-                files_done += 1
-                now = time.perf_counter()
-                if now - last_ui_update >= 0.1:
-                    report_progress(files_done, row_count, get_pct())
-                    last_ui_update = now
+            with closing(iter_sources(source_path, cancel_event)) as sources:
+                for source in sources:
+                    if cancel_event.is_set():
+                        break
+                    input_bytes = source.total_input_bytes
+                    try:
+                        chunks = iter_data_chunks(
+                            source, included_cols, specs, use_pyarrow_engine, delimiter_choice, cancel_event,
+                        )
+                        with closing(chunks):
+                            for chunk in chunks:
+                                if cancel_event.is_set():
+                                    break
+                                if len(chunk):
+                                    table, new_nulls = build_converted_table(chunk, specs, coerce_invalid)
+                                    table = table.rename_columns(final_names)
+                                    if output_schema is None:
+                                        output_schema = table.schema
+                                    elif table.schema != output_schema:
+                                        table = table.cast(output_schema)
+                                    null_counts.update({rename_map.get(col, col): count for col, count in new_nulls.items()})
+                                    batch_tables.append(table)
+                                    batch_rows += table.num_rows
+                                    row_count += table.num_rows
+                                    if batch_rows >= BATCH_ROW_LIMIT:
+                                        flush_batch()
+                                update_progress(source)
+                    except Exception as exc:
+                        raise ValueError(f"{source.name}: {exc}") from exc
+                    if not cancel_event.is_set():
+                        files_done += 1
+                        update_progress(source)
 
         if not cancel_event.is_set():
-            flush_batch()
-
-        if writer is not None:
-            writer.close()
-            writer = None
-
-        if cancel_event.is_set():
-            if os.path.exists(parquet_path):
-                try:
-                    os.remove(parquet_path)
-                except Exception:
-                    pass
-            report_finished("Conversion cancelled.", True)
-            return
-
-        if row_count == 0:
-            report_finished("No CSV rows found in selected source.", True)
-            return
-
-        elapsed_str = format_duration(time.perf_counter() - start_time)
-        output_bytes = os.path.getsize(parquet_path)
-
-        if input_bytes > 0:
-            ratio_pct = (1.0 - (output_bytes / input_bytes)) * 100.0
-            ratio_label = f"{ratio_pct:.1f}% smaller" if ratio_pct >= 0 else f"{abs(ratio_pct):.1f}% larger"
-            size_summary = f"{format_bytes(input_bytes)} -> {format_bytes(output_bytes)}, {ratio_label}"
-        else:
-            size_summary = format_bytes(output_bytes)
-
-        msg = (
-            f"Done in {elapsed_str}! {os.path.basename(parquet_path)} "
-            f"({size_summary}) — {files_done:,} CSV(s), {row_count:,} rows"
-        )
-        report_finished(msg, False)
-
-    except Exception as e:
-        if writer is not None:
-            try:
+            if row_count == 0:
+                message = "No data rows found in selected source."
+            else:
+                flush_batch()
                 writer.close()
-            except Exception:
-                pass
-        if os.path.exists(parquet_path):
-            try:
-                os.remove(parquet_path)
-            except Exception:
-                pass
-        err_msg = f"Error: {e}"
-        report_finished(err_msg, True)
+                writer = None
+                with open(temp_path, "r+b") as stream:
+                    os.fsync(stream.fileno())
+                output_bytes = os.path.getsize(temp_path)
+                if not cancel_event.is_set():
+                    os.replace(temp_path, parquet_path)
+                    temp_path = None
+                    elapsed = format_duration(time.perf_counter() - start_time)
+                    size_summary = format_size_summary(input_bytes, output_bytes)
+                    message = (
+                        f"Done in {elapsed}! {os.path.basename(parquet_path)} "
+                        f"({size_summary}) — {files_done:,} file(s), {row_count:,} rows"
+                    )
+                    is_error = False
+    except Exception as exc:
+        message = f"Error: {exc}"
     finally:
+        if writer is not None:
+            with suppress(Exception):
+                writer.close()
+        if temp_path is not None:
+            with suppress(OSError):
+                os.unlink(temp_path)
         gc.collect()
         pa.default_memory_pool().release_unused()
+
+    if coerce_invalid and not is_error:
+        report_finished(message, False, {col: null_counts[col] for col in final_names})
+    else:
+        report_finished(message, is_error)

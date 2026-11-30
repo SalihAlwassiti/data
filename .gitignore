@@ -1,2 +1,6 @@
 __pycache__/
 *.py[cod]
+test_data_gen.py
+synthetic_10m_50cols.parquet
+test_unique.py
+synthetic_10m_50cols.csv
