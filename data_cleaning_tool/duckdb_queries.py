@@ -8,9 +8,6 @@ else:
     from display_formatting import format_pct
 
 
-NO_NULL_SENTINEL = "__DUCKDB_NO_NULL_9F8E7D__"
-
-
 def quote_ident(identifier):
     """Double-quote a SQL column identifier safely for DuckDB."""
     return '"' + str(identifier).replace('"', '""') + '"'
@@ -52,7 +49,7 @@ def classify_data_type(type_str):
             return classify_data_type(m.group(1).strip())
         return "other"
 
-    if any(k in t for k in ("LIST", "ARRAY", "MAP", "[]")):
+    if t.startswith(("LIST", "ARRAY", "MAP", "LARGE_LIST", "FIXED_SIZE_LIST")) or re.search(r"\[\d*\]$", t):
         return "list_or_map"
     if "STRUCT" in t:
         return "struct"
@@ -62,10 +59,12 @@ def classify_data_type(type_str):
         return "temporal"
     if re.search(r"\b(FLOAT|FLOAT16|FLOAT32|FLOAT64|HALFFLOAT|DOUBLE|REAL)\b", t):
         return "float"
+    if re.match(r"^(DECIMAL|NUMERIC)\b", t):
+        return "decimal"
     if re.search(
         r"\b(INT|INT8|INT16|INT32|INT64|UINT8|UINT16|UINT32|UINT64|"
         r"TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|"
-        r"UINTEGER|UBIGINT|UHUGEINT|DECIMAL|NUMERIC)\b",
+        r"UINTEGER|UBIGINT|UHUGEINT)\b",
         t,
     ):
         return "integer"
@@ -75,11 +74,17 @@ def classify_data_type(type_str):
 
 
 def is_numeric_category(category):
-    return category in ("integer", "float")
+    return category in ("integer", "float", "decimal")
+
+
+def empty_collection_sql(column, duck_type):
+    if duck_type.upper().startswith("MAP"):
+        return f"cardinality({column}) = 0"
+    return f"len({column}) = 0"
 
 
 def fetch_arrow_compat(con, sql):
-    """Execute SQL and return a PyArrow Table across all DuckDB 1.x versions."""
+    """Execute SQL and return a PyArrow Table across DuckDB versions."""
     rel = con.sql(sql)
     if hasattr(rel, "to_arrow_table"):
         return rel.to_arrow_table()
@@ -88,16 +93,17 @@ def fetch_arrow_compat(con, sql):
     return rel.arrow().read_all()
 
 
-def compute_preview_summary(con, relation_expr, col_cat_pairs, *, include_unique=False, extra_aggregates=()):
+def compute_preview_summary(con, relation_expr, column_types, *, include_unique=False, extra_aggregates=()):
     """Collect row totals, column stats, and additional aggregates in one scan."""
     select_parts = ["COUNT(*)", *extra_aggregates]
-    for col_name, cat in col_cat_pairs:
+    for col_name, duck_type in column_types:
+        cat = classify_data_type(duck_type)
         q_col = quote_ident(col_name)
         null_expr = f"SUM(CASE WHEN {q_col} IS NULL THEN 1 ELSE 0 END)"
         if cat == "text":
             blank_expr = f"SUM(CASE WHEN {q_col} IS NOT NULL AND regexp_matches({q_col}, '^\\s*$') THEN 1 ELSE 0 END)"
         elif cat == "list_or_map":
-            blank_expr = f"SUM(CASE WHEN {q_col} IS NOT NULL AND len({q_col}) = 0 THEN 1 ELSE 0 END)"
+            blank_expr = f"SUM(CASE WHEN {empty_collection_sql(q_col, duck_type)} THEN 1 ELSE 0 END)"
         else:
             blank_expr = "0"
 
@@ -112,7 +118,7 @@ def compute_preview_summary(con, relation_expr, col_cat_pairs, *, include_unique
     stats_map = {}
     offset = 1 + len(extra_aggregates)
     stride = 3 if include_unique else 2
-    for col_name, _ in col_cat_pairs:
+    for col_name, _ in column_types:
         null_cnt = row[offset] or 0
         total_nulls += null_cnt
         blank_cnt = row[offset + 1] or 0
@@ -144,12 +150,21 @@ def get_pyarrow_parquet_schema_map(source_path):
 
 
 def build_source_relation_sql(source_path):
-    """Build a glob-safe DuckDB table-function expression keeping empty CSV strings as ''."""
+    """Build a glob-safe scan using SQL NULL for empty fields during CSV inference."""
     norm = source_path.replace("\\", "/")
     escaped_file = escape_duckdb_glob(norm)
     if norm.lower().endswith(".parquet"):
         return f"read_parquet({quote_literal(escaped_file)})"
-    return f"read_csv_auto({quote_literal(escaped_file)}, nullstr=[{quote_literal(NO_NULL_SENTINEL)}])"
+    return f"read_csv_auto({quote_literal(escaped_file)})"
+
+
+def preserve_csv_text_blanks(relation, columns):
+    """Keep empty text cells distinct from NULL after inferring with empty fields as NULL."""
+    text_columns = [quote_literal(name) for name, duck_type in columns if duck_type == "VARCHAR"]
+    if not text_columns:
+        return relation
+    types = ", ".join(f"{quote_literal(name)}: {quote_literal(duck_type)}" for name, duck_type in columns)
+    return f"{relation[:-1]}, types={{{types}}}, force_not_null=[{', '.join(text_columns)}])"
 
 
 def build_null_sum_expr(kept_cols):

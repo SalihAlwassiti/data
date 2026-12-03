@@ -22,8 +22,6 @@ def format_preview_cell(val):
 def format_numeric_stat(val):
     if val is None:
         return "NULL"
-    if isinstance(val, int) and not isinstance(val, bool):
-        return f"{val:,}"
     try:
         fval = float(val)
     except (TypeError, ValueError):
@@ -34,9 +32,11 @@ def format_numeric_stat(val):
         return "Inf" if fval > 0 else "-Inf"
     if fval == 0.0:
         return "0"
-    if fval.is_integer() and abs(fval) < 1e15:
-        return f"{int(round(fval)):,}"
-    if abs(fval) < 0.01 or abs(fval) >= 1e12:
+    for scale, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if abs(fval) >= scale:
+            short = f"{fval / scale:.2f}".rstrip("0").rstrip(".")
+            return f"{short}{suffix}"
+    if abs(fval) < 0.01:
         return f"{fval:.4g}"
     return f"{fval:,.2f}".rstrip("0").rstrip(".")
 

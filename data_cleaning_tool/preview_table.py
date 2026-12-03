@@ -1,16 +1,103 @@
+from bisect import bisect_left, bisect_right
+import tkinter as tk
+
 if __package__:
     from .display_formatting import format_preview_cell, get_pct_red_colors
 else:
     from display_formatting import format_preview_cell, get_pct_red_colors
 
 
-def clear_treeview(tree):
-    tree.delete(*tree.get_children())
-    tree["columns"] = ()
+class PreviewGrid(tk.Canvas):
+    """Draw the visible cells so each can have its own text color."""
+
+    def __init__(self, master, font, row_height, **kwargs):
+        super().__init__(master, xscrollincrement=1, yscrollincrement=row_height, **kwargs)
+        self.font = font
+        self.row_height = row_height
+        self.columns = []
+        self.edges = [0]
+        self.row_count = 0
+        self.selected_row = None
+        self.draw_job = None
+        self.bind("<Configure>", self.schedule_draw)
+        self.bind("<Button-1>", self.select_row)
+        self.bind("<Up>", lambda event: self.move_selection(-1))
+        self.bind("<Down>", lambda event: self.move_selection(1))
+        self.bind("<MouseWheel>", self.scroll_rows)
+        self.bind("<Button-4>", self.scroll_rows)
+        self.bind("<Button-5>", self.scroll_rows)
+
+    def set_data(self, columns, edges, row_count):
+        self.columns = columns
+        self.edges = edges
+        self.row_count = row_count
+        self.selected_row = None
+        self.configure(scrollregion=(0, 0, edges[-1], row_count * self.row_height))
+        self.xview_moveto(0)
+        self.yview_moveto(0)
+        self.schedule_draw()
+
+    def scroll_rows(self, event):
+        step = (-1 if event.num == 4 else 1) if event.num in (4, 5) else (-1 if event.delta > 0 else 1)
+        self.yview_scroll(step * 3, "units")
+        return "break"
+
+    def select_row(self, event):
+        self.focus_set()
+        row = int(self.canvasy(event.y) // self.row_height)
+        self.selected_row = row if 0 <= row < self.row_count else None
+        self.schedule_draw()
+
+    def move_selection(self, step):
+        if self.row_count:
+            row = 0 if self.selected_row is None else self.selected_row + step
+            self.selected_row = min(max(0, row), self.row_count - 1)
+            top = self.canvasy(0)
+            y = self.selected_row * self.row_height
+            if y < top or y + self.row_height > top + self.winfo_height():
+                self.yview_moveto(y / (self.row_count * self.row_height))
+            self.schedule_draw()
+        return "break"
+
+    def schedule_draw(self, _event=None):
+        if self.draw_job is None:
+            self.draw_job = self.after_idle(self.draw_visible)
+
+    def draw_visible(self):
+        self.draw_job = None
+        self.delete("all")
+        x_left = self.canvasx(0)
+        x_right = self.canvasx(self.winfo_width())
+        first_col = max(0, bisect_right(self.edges, x_left) - 1)
+        end_col = min(len(self.columns), bisect_left(self.edges, x_right))
+        first_row = max(0, int(self.canvasy(0) // self.row_height))
+        end_row = min(self.row_count, 1 + int(self.canvasy(self.winfo_height()) // self.row_height))
+        for row in range(first_row, end_row):
+            top = row * self.row_height
+            if row == self.selected_row:
+                self.create_rectangle(x_left, top, x_right, top + self.row_height, fill="#1f4e72", width=0)
+            for col in range(first_col, end_col):
+                val = self.columns[col][row]
+                color = "#fca5a5" if val is None else "#fcd34d" if val == "" else "#dce4ee"
+                left, right = self.edges[col : col + 2]
+                text = self.fit_text(format_preview_cell(val), right - left - 10)
+                self.create_text(left + 5, top + self.row_height / 2, text=text, font=self.font, fill=color, anchor="w")
+
+    def fit_text(self, text, width):
+        if self.font.measure(text) <= width:
+            return text
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.font.measure(text[:mid] + "…") <= width:
+                low = mid
+            else:
+                high = mid - 1
+        return text[:low] + "…"
 
 
 def rebuild_preview_header_bar(
-    tree, header_canvas, columns, stats_by_column, header_bold_font, stat_font, stat_bold_font
+    header_canvas, columns, stats_by_column, header_bold_font, stat_font, stat_bold_font
 ):
     """Render column headers directly as lightweight Canvas items for fast horizontal scrolling."""
     header_canvas.delete("all")
@@ -19,11 +106,12 @@ def rebuild_preview_header_bar(
 
     if not columns:
         header_canvas.configure(height=header_h, scrollregion=(0, 0, 0, header_h))
-        return
+        return [0]
 
     header_canvas.configure(height=header_h)
-    x = 0
+    edges = [0]
     for col in columns:
+        x = edges[-1]
         stats = stats_by_column.get(col)
 
         name_w = header_bold_font.measure(col) + 10
@@ -95,27 +183,22 @@ def rebuild_preview_header_bar(
                     anchor="w",
                 )
 
-        tree.column(col, width=col_width, minwidth=col_width, anchor="w", stretch=False)
-        x += col_width
+        edges.append(x + col_width)
 
-    header_canvas.configure(scrollregion=(0, 0, x, header_h))
+    header_canvas.configure(scrollregion=(0, 0, edges[-1], header_h))
     header_canvas.xview_moveto(0)
+    return edges
 
 
-def render_treeview(
-    tree, arrow_table, stats_by_column, *, header_canvas, header_bold_font, stat_font, stat_bold_font
+def render_preview_grid(
+    grid, arrow_table, stats_by_column, *, header_canvas, header_bold_font, stat_font, stat_bold_font
 ):
-    clear_treeview(tree)
-    cols = arrow_table.column_names
-    tree["columns"] = cols
-    rebuild_preview_header_bar(
-        tree, header_canvas, cols, stats_by_column or {}, header_bold_font, stat_font, stat_bold_font
+    edges = rebuild_preview_header_bar(
+        header_canvas, arrow_table.column_names, stats_by_column or {}, header_bold_font, stat_font, stat_bold_font
     )
 
     py_cols = []
     for column in arrow_table.columns:
         py_cols.append(column.to_pylist())
         yield
-    for row_vals in zip(*py_cols):
-        tree.insert("", "end", values=[format_preview_cell(v) for v in row_vals])
-        yield
+    grid.set_data(py_cols, edges, arrow_table.num_rows)

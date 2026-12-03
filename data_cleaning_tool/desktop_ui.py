@@ -1,3 +1,5 @@
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
 from functools import partial
 import math
 import os
@@ -13,14 +15,14 @@ if __package__:
     from . import cleaning_rules, cleaning_workers, preview_table
     from .cleaning_workers import PREVIEW_ROW_LIMIT
     from .display_formatting import format_duration, format_preview_cell
-    from .duckdb_queries import build_source_relation_sql, is_numeric_category
+    from .duckdb_queries import build_source_relation_sql, classify_data_type, is_numeric_category
 else:
     import cleaning_rules
     import cleaning_workers
     import preview_table
     from cleaning_workers import PREVIEW_ROW_LIMIT
     from display_formatting import format_duration, format_preview_cell
-    from duckdb_queries import build_source_relation_sql, is_numeric_category
+    from duckdb_queries import build_source_relation_sql, classify_data_type, is_numeric_category
 
 
 try:
@@ -31,9 +33,15 @@ except ImportError:
     HAS_DND = False
 
 
-HSCROLL_UNIT_MULTIPLIER = 16
+PREVIEW_WHEEL_PIXELS = 180
+RULE_INPUT_WIDTH = 168
+RULE_INPUT_HEIGHT = 24
+TYPE_COLUMN_WIDTH = 124
+STATS_COLUMN_WIDTH = 224
+RULE_COLUMN_WIDTHS = (50, 124, TYPE_COLUMN_WIDTH, STATS_COLUMN_WIDTH, *(RULE_INPUT_WIDTH,) * 6)
+RULE_TEXT_KEYS = ("find_var", "replace_var", "filter_var", "date_format_var", "constant_var")
 
-DEFAULT_NULL_VALUES_TEXT = "Null, NaN, None, N/A"
+DEFAULT_NULL_VALUES_TEXT = "'Null', 'NaN', 'None', 'N/A'"
 
 OUTPUT_FORMATS = [
     "Parquet",
@@ -98,30 +106,26 @@ STATUS_ERR = "#f87171"
 
 MENU_BG = "#2b2d30"
 MENU_FG = "#dce4ee"
-MENU_ACTIVE_BG = "#1f6aa5"
-MENU_SELECT = "#3b8ed0"
 
 selected_source = None
 source_relation_sql = ""
 total_source_rows = 0
 raw_total_nulls = 0
-row_widget_refs = []
+column_rows = []
 header_rules_mb = None
 header_rule_vars = {}
 header_keep_var = None
 header_keep_chk = None
 steps_window_visible = False
 is_busy = False
-row_state_job = None
 steps_job = None
 displayed_steps = None
+rules_popover = None
 
 
-def run_ui_batches(work, is_current=lambda: True):
+def run_ui_batches(work):
     """Yield to Tk between slices of widget work."""
     def advance():
-        if not is_current():
-            return
         deadline = perf_counter() + 0.012
         for _ in work:
             if perf_counter() >= deadline:
@@ -154,6 +158,12 @@ def _set_entry_state(entry, state):
         )
 
 
+def _configure_changed(widget, **options):
+    changes = {key: value for key, value in options.items() if widget.cget(key) != value}
+    if changes:
+        widget.configure(**changes)
+
+
 def _set_upload_and_cancel_busy(busy):
     if busy:
         upload_btn.configure(
@@ -183,37 +193,13 @@ def _set_upload_and_cancel_busy(busy):
         )
 
 
-def _create_dark_menu(master):
-    return tk.Menu(
-        master,
-        tearoff=0,
-        bg=MENU_BG,
-        fg=MENU_FG,
-        activebackground=MENU_ACTIVE_BG,
-        activeforeground="#ffffff",
-        selectcolor=MENU_SELECT,
-        borderwidth=1,
-        relief="flat",
-        font=("Segoe UI", 9),
-    )
-
-
-def _open_button_menu(button, menu):
-    if button.cget("state") == "disabled":
-        return
-    try:
-        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
-    finally:
-        menu.grab_release()
-
-
-def _create_option_menu(master, variable, values, width, command=None):
+def _create_option_menu(master, variable, values, width, command=None, *, height=26, state="disabled"):
     return ctk.CTkOptionMenu(
         master,
         variable=variable,
         values=values,
         width=width,
-        height=26,
+        height=height,
         corner_radius=6,
         fg_color=BG_INPUT,
         button_color=BG_BUTTON,
@@ -226,7 +212,7 @@ def _create_option_menu(master, variable, values, width, command=None):
         font=("Segoe UI", 11),
         dropdown_font=("Segoe UI", 11),
         dynamic_resizing=False,
-        state="disabled",
+        state=state,
         command=command,
     )
 
@@ -253,6 +239,7 @@ def load_source(source_path):
     _set_upload_and_cancel_busy(True)
     status_label.configure(text="Inspecting source schema, stats, and row count...", text_color=STATUS_INFO)
 
+    cleaning_workers.begin_operation()
     threading.Thread(
         target=cleaning_workers.load_source_worker,
         args=(
@@ -276,9 +263,8 @@ def _on_load_done(
     sample_table,
     elapsed,
 ):
-    global selected_source, source_relation_sql, total_source_rows, raw_total_nulls, is_busy, row_state_job
+    global selected_source, source_relation_sql, total_source_rows, raw_total_nulls, is_busy
 
-    row_state_job = None
     selected_source = source_path
     source_relation_sql = rel_sql
     total_source_rows = total_rows
@@ -295,8 +281,9 @@ def _on_load_done(
         if col_name in numeric_stats_map:
             display_info_map[col_name] = numeric_stats_map[col_name]
         else:
-            first_value = next((v for v in sample_table[col_name].to_pylist() if v is not None), None)
-            display_info_map[col_name] = format_preview_cell(first_value)
+            values = (scalar.as_py() for scalar in sample_table[col_name])
+            first_value = next((value for value in values if value is not None), None)
+            display_info_map[col_name] = (format_preview_cell(first_value), None)
             yield
 
     dedup_mode_var.set("Composite Key")
@@ -322,11 +309,18 @@ def _on_load_done(
     )
 
     is_busy = False
-    set_controls_state("normal", update_rows=False)
+    set_controls_state("normal")
     _set_upload_and_cancel_busy(False)
+    loaded = f"Loaded in {format_duration(elapsed)}."
+    text_fallbacks = [spec["col"] for spec in col_specs if "csv_inferred_type" in spec]
+    if text_fallbacks:
+        names = ", ".join(text_fallbacks[:3])
+        if len(text_fallbacks) > 3:
+            names += f" and {len(text_fallbacks) - 3} more"
+        loaded += f" Read {names} as text after a type mismatch."
     status_label.configure(
-        text=f"Loaded in {format_duration(elapsed)}.",
-        text_color=TEXT_SECONDARY,
+        text=loaded,
+        text_color=STATUS_INFO if text_fallbacks else TEXT_SECONDARY,
     )
 
 
@@ -404,481 +398,698 @@ def parse_export_limit():
     return "all", None
 
 
-def set_controls_state(state, *, update_rows=True):
-    global row_state_job
-    has_source = bool(selected_source)
-    effective = state if has_source else "disabled"
+def set_controls_state(state):
+    enabled = state == "normal" and bool(selected_source)
+    effective = "normal" if enabled else "disabled"
+    if not enabled:
+        close_rules_popover()
 
-    if effective == "normal":
-        preview_btn.configure(state="normal", fg_color=BG_BUTTON, border_color=BORDER_INPUT)
-        export_btn.configure(state="normal", fg_color=ACCENT_BLUE)
-    else:
-        preview_btn.configure(state="disabled", fg_color=BG_DISABLED, border_color=BORDER_DISABLED)
-        export_btn.configure(state="disabled", fg_color=ACCENT_BLUE_DISABLED)
-
+    _configure_changed(
+        preview_btn, state=effective, fg_color=BG_BUTTON if enabled else BG_DISABLED,
+        border_color=BORDER_INPUT if enabled else BORDER_DISABLED,
+    )
+    _configure_changed(export_btn, state=effective, fg_color=ACCENT_BLUE if enabled else ACCENT_BLUE_DISABLED)
     _set_entry_state(null_values_entry, effective)
-    case_insensitive_chk.configure(state=effective)
-    show_unique_chk.configure(state=effective)
-    row_dedup_chk.configure(state=effective)
-    first_by_cb.configure(state=effective)
-    dedup_mode_cb.configure(state=effective)
-    out_format_cb.configure(state=effective)
-    export_limit_mode_cb.configure(state=effective)
+    _set_entry_state(column_search_entry, effective)
+    for control in (reset_rules_btn, case_insensitive_chk, show_unique_chk, row_dedup_chk,
+                    out_format_cb, export_limit_mode_cb):
+        _configure_changed(control, state=effective)
+    sync_date_dedup_options()
 
-    if effective == "normal" and export_limit_mode_var.get() != "All Rows":
-        _set_entry_state(export_limit_val_entry, "normal")
-    else:
-        _set_entry_state(export_limit_val_entry, "disabled")
-
+    export_limit_enabled = enabled and export_limit_mode_var.get() != "All Rows"
+    _set_entry_state(export_limit_val_entry, "normal" if export_limit_enabled else "disabled")
     if header_keep_chk is not None:
-        header_keep_chk.configure(state=effective)
+        _configure_changed(header_keep_chk, state=effective)
     if header_rules_mb is not None:
-        header_rules_mb.configure(
-            state=effective,
-            fg_color=BG_BUTTON if effective == "normal" else BG_DISABLED,
-            border_color=BORDER_INPUT if effective == "normal" else BORDER_DISABLED,
+        _configure_changed(
+            header_rules_mb, state=effective,
+            fg_color=BG_BUTTON if enabled else BG_DISABLED,
+            border_color=BORDER_INPUT if enabled else BORDER_DISABLED,
         )
-
-    row_state_job = job = object()
-    if not update_rows:
-        return
-
-    def update_row_controls():
-        for row in row_widget_refs:
-            row_effective = effective if row["keep_var"].get() else "disabled"
-            if row["keep_chk"].cget("state") == effective and row["rules_mb"].cget("state") == row_effective:
-                continue
-            row["keep_chk"].configure(state=effective)
-            _set_entry_state(row["find_entry"], row_effective)
-            _set_entry_state(row["replace_entry"], row_effective)
-            if row_effective == "normal":
-                row["rules_mb"].configure(state="normal")
-                _update_row_rules_button(row)
-            else:
-                row["rules_mb"].configure(
-                    state="disabled",
-                    fg_color=BG_DISABLED,
-                    border_color=BORDER_DISABLED,
-                    text_color=TEXT_DISABLED_DIM,
-                )
-            yield
-
-    run_ui_batches(update_row_controls(), lambda: row_state_job is job)
-
-
-def _update_row_rules_button(row):
-    active_rules = [(label, short) for var_key, label, short in RULE_OPTIONS if row[var_key].get()]
-
-    count = len(active_rules)
-    if count == 0:
-        label_text = "None ▾"
-    elif count == 1:
-        label_text = f"{active_rules[0][0]} ▾"
-    elif count <= 4:
-        label_text = f"{', '.join(short for _, short in active_rules)} ▾"
-    else:
-        label_text = f"{count} Rules ▾"
-
-    if not row["keep_var"].get():
-        row["rules_mb"].configure(
-            text=label_text,
-            fg_color=BG_DISABLED,
-            border_color=BORDER_DISABLED,
-            text_color=TEXT_DISABLED_DIM,
-        )
-    elif count == 0:
-        row["rules_mb"].configure(
-            text=label_text,
-            fg_color=BG_INPUT,
-            hover_color=BG_INPUT_HOVER,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_SECONDARY,
-        )
-    else:
-        row["rules_mb"].configure(
-            text=label_text,
-            fg_color=ACTIVE_RULE_BG,
-            hover_color=ACTIVE_RULE_HOVER,
-            border_color=ACTIVE_RULE_BORDER,
-            text_color=TEXT_PRIMARY,
-        )
-
-
-def _apply_row_keep_visual_state(row):
-    is_kept = row["keep_var"].get()
-    if is_kept:
-        row["col_label"].configure(text_color=TEXT_PRIMARY)
-        row["type_label"].configure(text_color=TEXT_SECONDARY)
-        row["info_label"].configure(
-            text_color=TEXT_NUMERIC if is_numeric_category(row["category"]) else TEXT_SECONDARY
-        )
-        if not is_busy and selected_source:
-            row["rules_mb"].configure(state="normal")
-            _set_entry_state(row["find_entry"], "normal")
-            _set_entry_state(row["replace_entry"], "normal")
-        _update_row_rules_button(row)
-    else:
-        row["col_label"].configure(text_color=TEXT_MUTED)
-        row["type_label"].configure(text_color=TEXT_DISABLED_DIM)
-        row["info_label"].configure(text_color=TEXT_DISABLED_DIM)
-        row["rules_mb"].configure(
-            state="disabled",
-            fg_color=BG_DISABLED,
-            border_color=BORDER_DISABLED,
-            text_color=TEXT_DISABLED_DIM,
-        )
-        _set_entry_state(row["find_entry"], "disabled")
-        _set_entry_state(row["replace_entry"], "disabled")
+    rules_table.set_enabled(enabled)
 
 
 def sync_date_dedup_options(reset_to_default=False):
-    kept_date_cols = [
-        r["col"] for r in row_widget_refs if r["keep_var"].get() and r["category"] == "temporal"
-    ]
-    options = ["By Order"] + kept_date_cols
-    if first_by_cb.cget("values") != options:
-        first_by_cb.configure(values=options)
-    current_val = first_by_var.get()
-    if reset_to_default or current_val not in options:
-        first_by_var.set("By Order")
+    active = any(row["keep_var"].get() and row["dedup_var"].get() for row in column_rows)
+    if active and selected_source:
+        if not column_dedup_controls.winfo_manager():
+            column_dedup_controls.pack(fill="x", padx=12, pady=(0, 8))
+    elif column_dedup_controls.winfo_manager():
+        column_dedup_controls.pack_forget()
+    state = "normal" if active and selected_source and not is_busy else "disabled"
+    options = list(cleaning_rules.date_dedup_options(column_rows))
+    _configure_changed(first_by_cb, state=state, values=options)
+    _configure_changed(dedup_mode_cb, state=state)
+    if reset_to_default or first_by_var.get() not in options:
+        _set_value(first_by_var, cleaning_rules.FIRST_OCCURRENCE)
+
+
+def _set_value(variable, value):
+    if variable.get() != value:
+        variable.set(value)
 
 
 def _sync_all_headers():
-    if not row_widget_refs:
-        return
     if header_keep_var is not None:
-        header_keep_var.set(all(r["keep_var"].get() for r in row_widget_refs))
-    kept_rows = [r for r in row_widget_refs if r["keep_var"].get()]
-    for var_key, _, _ in RULE_OPTIONS:
-        if var_key in header_rule_vars:
-            header_rule_vars[var_key].set(bool(kept_rows) and all(r[var_key].get() for r in kept_rows))
+        _set_value(header_keep_var, all(row["keep_var"].get() for row in column_rows))
+    kept = [row for row in column_rows if row["keep_var"].get()]
+    for key, variable in header_rule_vars.items():
+        eligible = [row for row in kept if cleaning_rules.rule_applies(row, key)]
+        _set_value(variable, bool(eligible) and all(row[key].get() for row in eligible))
 
 
-def on_row_keep_changed(row):
-    _apply_row_keep_visual_state(row)
+def _rules_changed():
     _sync_all_headers()
-    sync_date_dedup_options(reset_to_default=False)
+    sync_date_dedup_options()
     refresh_steps_window()
 
 
-def on_row_rule_changed(row, changed_key=None):
-    # Keep Lowercase and Uppercase mutually exclusive per column
-    if changed_key == "lower_var" and row["lower_var"].get():
-        row["upper_var"].set(False)
-    elif changed_key == "upper_var" and row["upper_var"].get():
-        row["lower_var"].set(False)
+def set_row_rule(row, key, enabled):
+    row[key].set(enabled)
+    if enabled and key in ("lower_var", "upper_var"):
+        other = "upper_var" if key == "lower_var" else "lower_var"
+        row[other].set(False)
 
-    _update_row_rules_button(row)
-    _sync_all_headers()
-    refresh_steps_window()
+
+def on_row_rule_changed(row, key, enabled):
+    set_row_rule(row, key, enabled)
+    rules_table.refresh_row(row)
+    _rules_changed()
 
 
 def clear_row_rules(row):
-    if is_busy:
-        return
-    for var_key, _, _ in RULE_OPTIONS:
-        row[var_key].set(False)
-    on_row_rule_changed(row)
+    for key, _, _ in RULE_OPTIONS:
+        row[key].set(False)
+    rules_table.refresh_row(row)
+    _rules_changed()
 
 
 def on_header_keep_toggle():
-    if is_busy or header_keep_var is None:
+    if is_busy:
         return
-    new_val = header_keep_var.get()
-    for row in row_widget_refs:
-        if row["keep_var"].get() != new_val:
-            row["keep_var"].set(new_val)
-            _apply_row_keep_visual_state(row)
-    _sync_all_headers()
-    sync_date_dedup_options(reset_to_default=False)
-    refresh_steps_window()
+    enabled = header_keep_var.get()
+    for row in column_rows:
+        row["keep_var"].set(enabled)
+    rules_table.refresh_visible()
+    _rules_changed()
 
 
-def on_header_rule_toggle(var_key):
-    if is_busy or var_key not in header_rule_vars:
-        return
-    new_val = header_rule_vars[var_key].get()
-
-    # Keep Lowercase and Uppercase mutually exclusive on bulk header toggle
-    if var_key == "lower_var" and new_val and "upper_var" in header_rule_vars:
-        header_rule_vars["upper_var"].set(False)
-    elif var_key == "upper_var" and new_val and "lower_var" in header_rule_vars:
-        header_rule_vars["lower_var"].set(False)
-
-    for row in row_widget_refs:
-        if not row["keep_var"].get() or row[var_key].get() == new_val:
-            continue
-        row[var_key].set(new_val)
-        if var_key == "lower_var" and new_val:
-            row["upper_var"].set(False)
-        elif var_key == "upper_var" and new_val:
-            row["lower_var"].set(False)
-        _update_row_rules_button(row)
-    _sync_all_headers()
-    refresh_steps_window()
+def on_header_rule_toggle(key):
+    enabled = header_rule_vars[key].get()
+    for row in column_rows:
+        if row["keep_var"].get() and cleaning_rules.rule_applies(row, key):
+            set_row_rule(row, key, enabled)
+    rules_table.refresh_visible()
+    _rules_changed()
 
 
 def clear_all_column_rules():
-    if is_busy:
+    for row in column_rows:
+        for key, _, _ in RULE_OPTIONS:
+            row[key].set(False)
+    rules_table.refresh_visible()
+    _rules_changed()
+
+
+def reset_cleaning_settings():
+    if is_busy or not selected_source:
         return
-    for var_key, _, _ in RULE_OPTIONS:
-        if var_key in header_rule_vars:
-            header_rule_vars[var_key].set(False)
-    for row in row_widget_refs:
-        active_keys = [var_key for var_key, _, _ in RULE_OPTIONS if row[var_key].get()]
-        if not active_keys:
-            continue
-        for var_key in active_keys:
-            row[var_key].set(False)
-        _update_row_rules_button(row)
-    refresh_steps_window()
+    close_rules_popover()
+    for row in column_rows:
+        row["keep_var"].set(True)
+        for key, _, _ in RULE_OPTIONS:
+            row[key].set(False)
+        for key in RULE_TEXT_KEYS:
+            row[key].set("")
+        row["cast_var"].set(cleaning_rules.KEEP_ORIGINAL)
+        row["fill_var"].set("None")
+
+    null_values_var.set(DEFAULT_NULL_VALUES_TEXT)
+    for variable in (case_insensitive_var, show_unique_var, row_dedup_var):
+        variable.set(False)
+    first_by_var.set(cleaning_rules.FIRST_OCCURRENCE)
+    dedup_mode_var.set("Composite Key")
+    out_format_var.set("Parquet")
+    export_limit_mode_var.set("All Rows")
+    export_limit_val_var.set("")
+    column_search_var.set("")
+    rules_table.refresh_visible()
+    on_export_limit_mode_changed()
+    _rules_changed()
+    status_label.configure(text="Cleaning settings reset. Run Preview Changes to update the preview.", text_color=STATUS_INFO)
+
+
+def filter_column_rows(*_args):
+    term = column_search_var.get().strip().casefold()
+    rules_table.set_rows([row for row in column_rows if term in row["col"].casefold()] if term else column_rows)
+
+
+def add_hover_tip(widget, text):
+    tooltip = None
+
+    def hide(_event=None):
+        nonlocal tooltip
+        if tooltip is not None:
+            tooltip.destroy()
+            tooltip = None
+
+    def show(_event):
+        nonlocal tooltip
+        message = text() if callable(text) else text
+        if tooltip is None and message:
+            tooltip = tk.Toplevel(widget)
+            tooltip.wm_overrideredirect(True)
+            tooltip.wm_geometry(f"+{widget.winfo_rootx() + 8}+{widget.winfo_rooty() + widget.winfo_height()}")
+            tk.Label(
+                tooltip, text=message, justify="left", bg=BG_HEADER, fg=TEXT_PRIMARY,
+                font=("Consolas", 10), padx=8, pady=5, relief="solid", borderwidth=1,
+            ).pack()
+
+    widget.bind("<Enter>", show, add="+")
+    widget.bind("<Leave>", hide, add="+")
+    widget.bind("<Unmap>", hide, add="+")
+
+
+def row_entry(parent, variable, width, *, height=24, state="normal"):
+    enabled = state == "normal"
+    return ctk.CTkEntry(
+        parent, textvariable=variable, font=("Consolas", 11), width=width, height=height, corner_radius=5,
+        border_width=1, fg_color=BG_INPUT if enabled else BG_DISABLED,
+        border_color=BORDER_INPUT if enabled else BORDER_DISABLED,
+        text_color=TEXT_PRIMARY if enabled else TEXT_MUTED, state=state,
+    )
+
+
+@dataclass(slots=True)
+class ColumnValue:
+    """Per-column state owned by the model, independent of the widgets showing it."""
+
+    value: str | bool
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+def fill_choices(row):
+    numeric = is_numeric_category(classify_data_type(cleaning_rules.output_type(row)))
+    return [option for option in cleaning_rules.FILL_OPTIONS if numeric or option not in ("Average", "Median")]
+
+
+class ColumnRuleView:
+    """A reusable set of controls for one visible column."""
+
+    def __init__(self, table, row):
+        self.table = table
+        self.row = row
+        self.syncing = False
+        self.frame = tk.Frame(table.canvas, bg=BG_CARD)
+        self.window = table.canvas.create_window(0, 0, window=self.frame, anchor="nw", state="hidden")
+        self.variables = {
+            key: tk.StringVar(self.frame, value=row[key].get())
+            for key in (*RULE_TEXT_KEYS, "cast_var", "fill_var")
+        }
+        self.variables["keep_var"] = tk.BooleanVar(self.frame, value=row["keep_var"].get())
+        keep_state = "normal" if table.enabled else "disabled"
+        state = "normal" if table.enabled and row["keep_var"].get() else "disabled"
+        self.keep = ctk.CTkCheckBox(
+            self.frame, text="", variable=self.variables["keep_var"], width=24, height=24, checkbox_width=16,
+            checkbox_height=16, state=keep_state, command=self._keep_changed,
+        )
+        self.labels = [tk.Label(
+            self.frame, bg=BG_CARD, anchor="w", justify="left", padx=0, pady=0, borderwidth=0, highlightthickness=0,
+        ) for _ in range(3)]
+        for index, label in enumerate(self.labels):
+            add_hover_tip(label, partial(self._tooltip_text, index))
+
+        self.rule_button = ctk.CTkButton(
+            self.frame, width=RULE_INPUT_WIDTH, height=RULE_INPUT_HEIGHT, corner_radius=6, border_width=1,
+            anchor="w", font=("Segoe UI", 11), text_color_disabled=TEXT_DISABLED_DIM, state=state,
+            command=self._open_rules,
+        )
+        find_state = state if row["category"] in cleaning_rules.REPLACE_CATEGORIES else "disabled"
+        self.find = self._make_entry(self.frame, "find_var", find_state)
+        self.replace = self._make_entry(self.frame, "replace_var", find_state)
+        self.filter = self._make_entry(self.frame, "filter_var", state)
+
+        self.cast_frame = ctk.CTkFrame(self.frame, fg_color="transparent")
+        self.fill_frame = ctk.CTkFrame(self.frame, fg_color="transparent")
+        self.cast_menu = _create_option_menu(
+            self.cast_frame, self.variables["cast_var"], list(cleaning_rules.CAST_TYPES), RULE_INPUT_WIDTH,
+            partial(self._option_changed, "cast_var"), height=RULE_INPUT_HEIGHT, state=state,
+        )
+        self.fill_menu = _create_option_menu(
+            self.fill_frame, self.variables["fill_var"], fill_choices(row), RULE_INPUT_WIDTH,
+            partial(self._option_changed, "fill_var"), height=RULE_INPUT_HEIGHT, state=state,
+        )
+        self.cast_menu.pack(anchor="w")
+        self.fill_menu.pack(side="left")
+        self.date_format_entry = None
+        self.constant_entry = None
+        cells = (self.keep, *self.labels, self.rule_button, self.find, self.replace, self.filter,
+                 self.cast_frame, self.fill_frame)
+        for col, cell in enumerate(cells):
+            if col not in (1, 2, 3):
+                cell.place(x=table.column_x[col], rely=0.5, anchor="w")
+        self.place_labels()
+        self.refresh()
+
+    def place_labels(self):
+        for col, label in enumerate(self.labels, start=1):
+            font = self.table.column_font if col == 1 else self.table.stats_font
+            label.configure(font=font)
+            label.place(
+                x=self.table.px(self.table.column_x[col]), rely=0.5, anchor="w",
+                width=self.table.px(RULE_COLUMN_WIDTHS[col]),
+            )
+
+    def _tooltip_text(self, index):
+        if self.row is None:
+            return None
+        row = self.row
+        if index == 0:
+            return row["col"] if len(row["col"]) > 17 else None
+        if index == 1:
+            if inferred_type := row.get("csv_inferred_type"):
+                return f"Loaded as text after a CSV value failed to parse as {inferred_type}."
+            return row["display_type"] if len(row["display_type"]) > 15 else None
+        info, stats = row["display_info"]
+        return stats or (info if len(info) > 24 else None)
+
+    def attach(self, row):
+        self.row = row
+        self.refresh()
+
+    def detach(self):
+        if rules_popover is not None and rules_popover.anchor_widget is self.rule_button:
+            close_rules_popover()
+        focus_path = str(root.focus_get())
+        if focus_path.startswith(f"{self.frame}."):
+            self.table.canvas.focus_set()
+        self.table.canvas.itemconfigure(self.window, state="hidden")
+        self.row = None
+
+    def _make_entry(self, parent, key, state):
+        self.variables[key].trace_add("write", partial(self._text_changed, key))
+        return row_entry(parent, self.variables[key], RULE_INPUT_WIDTH, height=RULE_INPUT_HEIGHT, state=state)
+
+    def _keep_changed(self):
+        if self.row is not None:
+            self.row["keep_var"].set(self.variables["keep_var"].get())
+            self.table.refresh_row(self.row)
+            _rules_changed()
+
+    def _open_rules(self):
+        if self.row is not None:
+            open_rules_popover(self.rule_button, self.row)
+
+    def _text_changed(self, key, *_args):
+        if self.syncing or self.row is None:
+            return
+        self.row[key].set(self.variables[key].get())
+        if key == "find_var":
+            for rule, _, _ in RULE_OPTIONS:
+                if self.row[rule].get() and not cleaning_rules.rule_applies(self.row, rule):
+                    self.row[rule].set(False)
+            self._refresh_rule_button()
+            _sync_all_headers()
+        refresh_steps_window()
+
+    def _option_changed(self, key, choice):
+        row = self.row
+        if row is None:
+            return
+        row[key].set(choice)
+        if row["fill_var"].get() not in fill_choices(row):
+            row["fill_var"].set("None")
+        self.table.refresh_row(row)
+        self.table.relayout()
+        _rules_changed()
+        if key == "fill_var" and choice == "Constant":
+            canvas = self.table.canvas
+            if self.table.region[2] > canvas.canvasx(canvas.winfo_width()):
+                canvas.xview_moveto(1)
+
+    def _refresh_rule_button(self):
+        active = [(label, short) for key, label, short in RULE_OPTIONS if self.row[key].get()]
+        count = len(active)
+        if count == 0:
+            label = "None"
+        elif count == 1:
+            label = active[0][0]
+        elif count <= 3:
+            label = ", ".join(short for _, short in active)
+        else:
+            label = f"{count} Rules"
+        enabled = self.table.enabled and self.row["keep_var"].get()
+        if not enabled:
+            fg, hover, border, text = BG_DISABLED, BG_DISABLED, BORDER_DISABLED, TEXT_DISABLED_DIM
+        elif count:
+            fg, hover, border, text = ACTIVE_RULE_BG, ACTIVE_RULE_HOVER, ACTIVE_RULE_BORDER, TEXT_PRIMARY
+        else:
+            fg, hover, border, text = BG_INPUT, BG_INPUT_HOVER, BORDER_INPUT, TEXT_SECONDARY
+        _configure_changed(
+            self.rule_button, state="normal" if enabled else "disabled", text=f"{label} ▾",
+            fg_color=fg, hover_color=hover, border_color=border, text_color=text,
+        )
+
+    def refresh(self):
+        row = self.row
+        self.syncing = True
+        try:
+            for key, variable in self.variables.items():
+                _set_value(variable, row[key].get())
+        finally:
+            self.syncing = False
+
+        kept = row["keep_var"].get()
+        state = "normal" if kept and self.table.enabled else "disabled"
+        name, dtype = row["col"], row["display_type"]
+        if row.get("csv_inferred_type"):
+            dtype += " *"
+        info, stats = row["display_info"]
+        info_color = TEXT_NUMERIC if is_numeric_category(row["category"]) else TEXT_SECONDARY
+        _configure_changed(self.labels[0], text=name if len(name) <= 17 else name[:16] + "…",
+                           fg=TEXT_PRIMARY if kept else TEXT_MUTED)
+        _configure_changed(self.labels[1], text=dtype if len(dtype) <= 15 else dtype[:14] + "…",
+                           fg=TEXT_SECONDARY if kept else TEXT_DISABLED_DIM)
+        _configure_changed(self.labels[2], text=info if stats or len(info) <= 24 else info[:23] + "…",
+                           fg=info_color if kept else TEXT_DISABLED_DIM)
+        _configure_changed(self.keep, state="normal" if self.table.enabled else "disabled")
+        find_state = state if row["category"] in cleaning_rules.REPLACE_CATEGORIES else "disabled"
+        _set_entry_state(self.find, find_state)
+        _set_entry_state(self.replace, find_state)
+        _set_entry_state(self.filter, state)
+        _configure_changed(self.cast_menu, state=state)
+        _configure_changed(self.fill_menu, state=state, values=fill_choices(row))
+        self._refresh_rule_button()
+
+        if row["cast_var"].get() in cleaning_rules.FORMATTED_CASTS:
+            if self.date_format_entry is None:
+                self.date_format_entry = self._make_entry(self.cast_frame, "date_format_var", state)
+                add_hover_tip(self.date_format_entry, "Optional format, for example %d/%m/%Y.")
+            _set_entry_state(self.date_format_entry, state)
+            if not self.date_format_entry.winfo_manager():
+                self.date_format_entry.pack(anchor="w", pady=(2, 0))
+        elif self.date_format_entry is not None and self.date_format_entry.winfo_manager():
+            self.date_format_entry.pack_forget()
+
+        if row["fill_var"].get() == "Constant":
+            if self.constant_entry is None:
+                self.constant_entry = self._make_entry(self.fill_frame, "constant_var", state)
+                add_hover_tip(self.constant_entry, "Value to use for NULL cells.")
+            _set_entry_state(self.constant_entry, state)
+            if not self.constant_entry.winfo_manager():
+                self.constant_entry.pack(side="left", padx=(6, 0))
+        elif self.constant_entry is not None and self.constant_entry.winfo_manager():
+            self.constant_entry.pack_forget()
+
+
+class RulesTable:
+    """Lay out the full scroll range and mount controls only around the viewport."""
+
+    def __init__(self, canvas, scale_pixels):
+        self.canvas = canvas
+        self.scale_pixels = scale_pixels
+        self.header = tk.Frame(canvas, bg=BG_CARD)
+        self.header_window = canvas.create_window(0, 0, window=self.header, anchor="nw")
+        self.enabled = False
+        self.rows = []
+        self.views = {}
+        self.spare_views = []
+        self.edges = [0]
+        self.region = None
+        self.scale = None
+        self.draw_job = None
+        self.refreshing = False
+        self.draw_requested = False
+        self.column_x = [6]
+        for width in RULE_COLUMN_WIDTHS:
+            self.column_x.append(self.column_x[-1] + width + 6)
+        canvas.bind("<Configure>", self._resize)
+
+    def px(self, value):
+        return round(self.scale_pixels(value))
+
+    def _resize(self, _event):
+        if self.scale != self.scale_pixels(1):
+            self.relayout()
+        self.schedule_draw()
+
+    def set_enabled(self, enabled):
+        if self.enabled != enabled:
+            self.enabled = enabled
+            self.refresh_visible()
+        if enabled:
+            self.schedule_draw()
+
+    def set_rows(self, rows):
+        self.rows = list(rows)
+        self.relayout()
+        self.canvas.yview_moveto(0)
+        self.schedule_draw()
+
+    def relayout(self):
+        scale = self.scale_pixels(1)
+        if scale != self.scale:
+            self.scale = scale
+            self.column_font = ("Segoe UI", -max(1, self.px(11)))
+            self.stats_font = ("Consolas", -max(1, self.px(12)))
+            font = tkfont.Font(root=self.canvas, font=self.stats_font)
+            self.stats_line_height = font.metrics("linespace")
+            for view in (*self.views.values(), *self.spare_views):
+                view.place_labels()
+
+        header_height = self.px(32) if header_keep_chk is not None else 0
+        width = self.column_x[-1] - 3
+        if any(row["fill_var"].get() == "Constant" for row in self.rows):
+            width += RULE_INPUT_WIDTH + 6
+        width = self.px(width)
+        edges = [header_height]
+        line_pad = self.px(4)
+        for row in self.rows:
+            info = row["display_info"][0]
+            content_height = max(self.px(RULE_INPUT_HEIGHT), self.stats_line_height * (info.count("\n") + 1))
+            if row["cast_var"].get() in cleaning_rules.FORMATTED_CASTS:
+                content_height = max(content_height, self.px(2 * RULE_INPUT_HEIGHT + 2))
+            edges.append(edges[-1] + content_height + line_pad)
+        region = (0, 0, width, edges[-1])
+        if region != self.region or edges != self.edges:
+            self.region = region
+            self.edges = edges
+            self.canvas.itemconfigure(self.header_window, width=width, height=header_height)
+            self.canvas.configure(scrollregion=region)
+            self.schedule_draw()
+
+    def schedule_draw(self):
+        if self.refreshing:
+            self.draw_requested = True
+        elif self.draw_job is None:
+            self.draw_job = self.canvas.after_idle(self.draw_visible)
+
+    def draw_visible(self):
+        try:
+            if self.refreshing:
+                self.draw_requested = True
+                return
+            top = self.canvas.canvasy(0)
+            bottom = top + self.canvas.winfo_height()
+            first = max(0, bisect_right(self.edges, top) - 2)
+            end = min(len(self.rows), bisect_left(self.edges, bottom) + 1)
+            needed = {id(self.rows[index]): index for index in range(first, end)}
+            for key in self.views.keys() - needed.keys():
+                view = self.views.pop(key)
+                view.detach()
+                self.spare_views.append(view)
+
+            # During a source load, wait for the normal control state before
+            # constructing a fresh set of controls.
+            for key, index in needed.items():
+                if key in self.views:
+                    continue
+                row = self.rows[index]
+                if self.spare_views:
+                    view = self.spare_views.pop()
+                    view.attach(row)
+                elif self.enabled:
+                    view = ColumnRuleView(self, row)
+                else:
+                    continue
+                self.views[key] = view
+
+            # Map the whole batch together so the option menu constructors
+            # cannot run geometry passes on partially built rows.
+            for key, view in self.views.items():
+                index = needed[key]
+                y = self.edges[index]
+                height = self.edges[index + 1] - y
+                if self.canvas.coords(view.window) != [0.0, float(y)]:
+                    self.canvas.coords(view.window, 0, y)
+                if int(self.canvas.itemcget(view.window, "height")) != height:
+                    self.canvas.itemconfigure(view.window, height=height)
+                width = self.region[2]
+                if int(self.canvas.itemcget(view.window, "width")) != width:
+                    self.canvas.itemconfigure(view.window, width=width)
+                if self.canvas.itemcget(view.window, "state") != "normal":
+                    self.canvas.itemconfigure(view.window, state="normal")
+        finally:
+            self.draw_job = None
+
+    def refresh_row(self, row):
+        view = self.views.get(id(row))
+        if view is not None:
+            self._refresh_views((view,))
+
+    def refresh_visible(self):
+        self._refresh_views(self.views.values())
+
+    def _refresh_views(self, views):
+        self.refreshing = True
+        try:
+            for view in views:
+                view.refresh()
+        finally:
+            self.refreshing = False
+            if self.draw_requested:
+                self.draw_requested = False
+                self.schedule_draw()
+
+
+def _build_rules_header():
+    global header_rules_mb, header_keep_var, header_keep_chk
+
+    header = rules_table.header
+    header_keep_var = ctk.BooleanVar(value=True)
+    header_keep_chk = ctk.CTkCheckBox(
+        header, text="", variable=header_keep_var, width=50, height=24, checkbox_width=16,
+        checkbox_height=16, font=("Segoe UI", 10, "bold"), text_color=TEXT_PRIMARY, command=on_header_keep_toggle,
+    )
+    header_keep_chk.place(x=rules_table.column_x[0], rely=0.5, anchor="w")
+
+    headers = {
+        1: ("Column", None),
+        2: ("Type", None),
+        3: ("Sample / Numeric Stats", None),
+        5: ("Find", "Use single quotes for each value, for example 'apple', 'banana'."),
+        6: ("Replace With", "Use the same number of single-quoted values as in Find. Use '' for empty text."),
+        7: ("Filtering", "Examples: > 10, = 'Test', BETWEEN 1 AND 5, IN (1, 2), IS NOT NULL"),
+        8: ("Cast Type", "Optional date and timestamp format, for example %d/%m/%Y."),
+        9: ("Fill values", None),
+    }
+    for col, (label, help_text) in headers.items():
+        widget = ctk.CTkLabel(
+            header, text=label, font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY,
+            width=RULE_COLUMN_WIDTHS[col], height=24, anchor="w",
+        )
+        widget.place(x=rules_table.column_x[col], rely=0.5, anchor="w")
+        if help_text:
+            add_hover_tip(widget, help_text)
+
+    header_rules_mb = ctk.CTkButton(
+        header, text="Rules (All) ▾", width=RULE_INPUT_WIDTH, height=RULE_INPUT_HEIGHT,
+        corner_radius=6, border_width=1, fg_color=BG_BUTTON, hover_color=BG_BUTTON_HOVER, border_color=BORDER_INPUT,
+        text_color=TEXT_PRIMARY, text_color_disabled=TEXT_MUTED, anchor="w", font=("Segoe UI", 11, "bold"),
+        command=lambda: open_rules_popover(header_rules_mb),
+    )
+    header_rule_vars.update((key, ctk.BooleanVar(value=False)) for key, _, _ in RULE_OPTIONS)
+    header_rules_mb.place(x=rules_table.column_x[4], rely=0.5, anchor="w")
 
 
 def build_column_rows(col_specs, display_info_map):
-    global header_rules_mb, header_keep_var, header_keep_chk
+    column_rows.clear()
+    for spec in col_specs:
+        column_rows.append({
+            **spec,
+            "display_info": display_info_map.get(spec["col"], ("", None)),
+            "keep_var": ColumnValue(True),
+            **{key: ColumnValue(False) for key, _, _ in RULE_OPTIONS},
+            **{key: ColumnValue("") for key in RULE_TEXT_KEYS},
+            "cast_var": ColumnValue(cleaning_rules.KEEP_ORIGINAL),
+            "fill_var": ColumnValue("None"),
+        })
+    if header_keep_chk is None:
+        _build_rules_header()
+    _sync_all_headers()
+    if column_search_var.get().strip():
+        filter_column_rows()
+    else:
+        rules_table.set_rows(column_rows)
+    yield
 
-    row_widget_refs.clear()
-    for widget in rows_frame.winfo_children():
-        widget.destroy()
-        yield
-    header_rule_vars.clear()
-
-    rows_frame.grid_columnconfigure(3, weight=1)
-
-    # Row 0: Table Headers
-    header_keep_var = ctk.BooleanVar(value=True)
-    header_keep_chk = ctk.CTkCheckBox(
-        rows_frame,
-        text="Keep",
-        variable=header_keep_var,
-        width=58,
-        height=24,
-        checkbox_width=18,
-        checkbox_height=18,
-        corner_radius=4,
-        border_width=2,
-        font=("Segoe UI", 11, "bold"),
-        text_color=TEXT_PRIMARY,
-        command=on_header_keep_toggle,
-    )
-    header_keep_chk.grid(row=0, column=0, padx=(6, 4), pady=(2, 6), sticky="w")
-
-    text_headers = [
-        (1, "Column", 145),
-        (2, "Type", 130),
-        (3, "Sample Value / Numeric Stats", 260),
-        (5, "Find (comma-sep)", 150),
-        (6, "Replace With (comma-sep)", 150),
-    ]
-    for col_idx, label_text, width in text_headers:
-        lbl = ctk.CTkLabel(
-            rows_frame,
-            text=label_text,
-            font=("Segoe UI", 11, "bold"),
-            text_color=TEXT_PRIMARY,
-            width=width,
-            height=24,
-            anchor="w",
-        )
-        sticky = "ew" if col_idx == 3 else "w"
-        lbl.grid(row=0, column=col_idx, padx=4, pady=(2, 6), sticky=sticky)
-
-    # Header-level multi-select dropdown to bulk-toggle cleaning rules across all selected columns
-    header_rules_mb = ctk.CTkButton(
-        rows_frame,
-        text="Cleaning Rules (All) ▾",
-        width=185,
-        height=26,
-        corner_radius=6,
-        border_width=1,
-        fg_color=BG_BUTTON,
-        hover_color=BG_BUTTON_HOVER,
-        border_color=BORDER_INPUT,
-        text_color=TEXT_PRIMARY,
-        text_color_disabled=TEXT_MUTED,
-        anchor="w",
-        font=("Segoe UI", 11, "bold"),
-    )
-    header_rules_menu = _create_dark_menu(header_rules_mb)
-    for var_key, label_text, _ in RULE_OPTIONS:
-        h_var = ctk.BooleanVar(value=False)
-        header_rule_vars[var_key] = h_var
-        header_rules_menu.add_checkbutton(
-            label=label_text,
-            variable=h_var,
-            command=lambda vk=var_key: on_header_rule_toggle(vk),
-        )
-    header_rules_menu.add_separator()
-    header_rules_menu.add_command(label="Clear all rules", command=clear_all_column_rules)
-    header_rules_mb.configure(command=lambda b=header_rules_mb, m=header_rules_menu: _open_button_menu(b, m))
-    header_rules_mb.grid(row=0, column=4, padx=4, pady=(2, 6), sticky="w")
-
-    for idx, spec in enumerate(col_specs, start=1):
-        col_name = spec["col"]
-        duck_type = spec["duck_type"]
-        display_type = spec["display_type"]
-        category = spec["category"]
-        info_val = display_info_map.get(col_name, "")
-
-        keep_var = ctk.BooleanVar(value=True)
-        ws_var = ctk.BooleanVar(value=False)
-        lower_var = ctk.BooleanVar(value=False)
-        upper_var = ctk.BooleanVar(value=False)
-        null_var = ctk.BooleanVar(value=False)
-        empty_var = ctk.BooleanVar(value=False)
-        drop_null_var = ctk.BooleanVar(value=False)
-        dedup_var = ctk.BooleanVar(value=False)
-        find_var = ctk.StringVar(value="")
-        replace_var = ctk.StringVar(value="")
-
-        find_var.trace_add("write", lambda *_args: refresh_steps_window())
-        replace_var.trace_add("write", lambda *_args: refresh_steps_window())
-
-        keep_chk = ctk.CTkCheckBox(
-            rows_frame,
-            text="",
-            variable=keep_var,
-            width=24,
-            height=24,
-            checkbox_width=18,
-            checkbox_height=18,
-            corner_radius=4,
-            border_width=2,
-        )
-        short_col = (col_name[:19] + "…") if len(col_name) > 20 else col_name
-        col_label = ctk.CTkLabel(
-            rows_frame,
-            text=short_col,
-            font=("Segoe UI", 12),
-            width=145,
-            height=24,
-            anchor="w",
-            text_color=TEXT_PRIMARY,
-        )
-        short_dtype = (display_type[:18] + "…") if len(display_type) > 19 else display_type
-        type_label = ctk.CTkLabel(
-            rows_frame,
-            text=short_dtype,
-            font=("Consolas", 11),
-            width=130,
-            height=24,
-            anchor="w",
-            text_color=TEXT_SECONDARY,
-        )
-
-        if is_numeric_category(category):
-            display_text = info_val
-        else:
-            display_text = (info_val[:38] + "…") if len(info_val) > 39 else info_val
-
-        info_label = ctk.CTkLabel(
-            rows_frame,
-            text=display_text,
-            font=("Consolas", 11),
-            width=260,
-            height=24,
-            anchor="w",
-            text_color=TEXT_NUMERIC if is_numeric_category(category) else TEXT_SECONDARY,
-        )
-
-        rules_mb = ctk.CTkButton(
-            rows_frame,
-            text="None ▾",
-            width=185,
-            height=24,
-            corner_radius=6,
-            border_width=1,
-            fg_color=BG_INPUT,
-            hover_color=BG_INPUT_HOVER,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_SECONDARY,
-            text_color_disabled=TEXT_DISABLED_DIM,
-            anchor="w",
-            font=("Segoe UI", 11),
-        )
-        find_entry = ctk.CTkEntry(
-            rows_frame,
-            textvariable=find_var,
-            font=("Consolas", 11),
-            width=150,
-            height=24,
-            corner_radius=5,
-            border_width=1,
-            fg_color=BG_INPUT,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-        )
-        replace_entry = ctk.CTkEntry(
-            rows_frame,
-            textvariable=replace_var,
-            font=("Consolas", 11),
-            width=150,
-            height=24,
-            corner_radius=5,
-            border_width=1,
-            fg_color=BG_INPUT,
-            border_color=BORDER_INPUT,
-            text_color=TEXT_PRIMARY,
-        )
-
-        row_item = {
-            "col": col_name,
-            "duck_type": duck_type,
-            "display_type": display_type,
-            "category": category,
-            "keep_var": keep_var,
-            "ws_var": ws_var,
-            "lower_var": lower_var,
-            "upper_var": upper_var,
-            "null_var": null_var,
-            "empty_var": empty_var,
-            "drop_null_var": drop_null_var,
-            "dedup_var": dedup_var,
-            "find_var": find_var,
-            "replace_var": replace_var,
-            "keep_chk": keep_chk,
-            "col_label": col_label,
-            "type_label": type_label,
-            "info_label": info_label,
-            "rules_mb": rules_mb,
-            "find_entry": find_entry,
-            "replace_entry": replace_entry,
-        }
-
-        keep_chk.configure(command=lambda r=row_item: on_row_keep_changed(r))
-
-        rules_mb.configure(command=lambda r=row_item: _open_row_rules_menu(r))
-
-        keep_chk.grid(row=idx, column=0, padx=(6, 4), pady=2, sticky="w")
-        col_label.grid(row=idx, column=1, padx=4, pady=2, sticky="w")
-        type_label.grid(row=idx, column=2, padx=4, pady=2, sticky="w")
-        info_label.grid(row=idx, column=3, padx=4, pady=2, sticky="ew")
-        rules_mb.grid(row=idx, column=4, padx=4, pady=2, sticky="w")
-        find_entry.grid(row=idx, column=5, padx=4, pady=2, sticky="w")
-        replace_entry.grid(row=idx, column=6, padx=4, pady=2, sticky="w")
-
-        row_widget_refs.append(row_item)
-        yield
-
-    rows_frame._parent_canvas.yview_moveto(0)
+def close_rules_popover():
+    global rules_popover
+    if rules_popover is not None:
+        rules_popover.destroy()
+        rules_popover = None
 
 
-def _open_row_rules_menu(row):
-    if is_busy:
+def open_rules_popover(button, row=None):
+    global rules_popover
+    if is_busy or button.cget("state") == "disabled":
         return
-    button = row["rules_mb"]
-    menu = row.get("rules_menu")
-    if menu is None:
-        menu = _create_dark_menu(button)
-        for var_key, label_text, _ in RULE_OPTIONS:
-            menu.add_checkbutton(
-                label=label_text, variable=row[var_key],
-                command=lambda key=var_key: on_row_rule_changed(row, key),
-            )
-        menu.add_separator()
-        menu.add_command(label="Clear all", command=lambda: clear_row_rules(row))
-        row["rules_menu"] = menu
-    _open_button_menu(button, menu)
+    close_rules_popover()
+    popover = tk.Toplevel(root)
+    rules_popover = popover
+    popover.anchor_widget = button
+    popover.overrideredirect(True)
+    popover.configure(bg=MENU_BG, padx=8, pady=6, highlightthickness=1, highlightbackground=BORDER_INPUT)
+    variables = (
+        {key: tk.BooleanVar(popover, value=row[key].get()) for key, _, _ in RULE_OPTIONS}
+        if row is not None else header_rule_vars
+    )
+
+    def sync_choices():
+        for key, variable in variables.items():
+            _set_value(variable, row[key].get())
+
+    def choose_rule(key):
+        if row is None:
+            on_header_rule_toggle(key)
+        else:
+            on_row_rule_changed(row, key, variables[key].get())
+            sync_choices()
+
+    def clear_rules():
+        if row is None:
+            clear_all_column_rules()
+        else:
+            clear_row_rules(row)
+            sync_choices()
+
+    for key, label, _ in RULE_OPTIONS:
+        if row is not None:
+            enabled = cleaning_rules.rule_applies(row, key)
+        else:
+            enabled = any(r["keep_var"].get() and cleaning_rules.rule_applies(r, key) for r in column_rows)
+        tk.Checkbutton(
+            popover, text=label, variable=variables[key], command=partial(choose_rule, key), anchor="w",
+            state="normal" if enabled else "disabled", disabledforeground=TEXT_MUTED, selectcolor=BG_INPUT,
+            bg=MENU_BG, fg=MENU_FG, activebackground=MENU_BG, activeforeground=MENU_FG, font=("Segoe UI", 10),
+        ).pack(fill="x")
+    buttons = tk.Frame(popover, bg=MENU_BG)
+    buttons.pack(fill="x", pady=(4, 0))
+    for label, command in (("Clear", clear_rules), ("Done", close_rules_popover)):
+        tk.Button(buttons, text=label, command=command, bg=BG_BUTTON, fg=MENU_FG, relief="flat").pack(
+            side="left", padx=2, fill="x", expand=True,
+        )
+    popover.update_idletasks()
+    left = button.winfo_rootx()
+    top = button.winfo_rooty() + button.winfo_height()
+    if top + popover.winfo_reqheight() > root.winfo_screenheight():
+        top = button.winfo_rooty() - popover.winfo_reqheight()
+    popover.geometry(f"+{left}+{top}")
+
+    def dismiss_outside(event):
+        if not (left <= event.x_root < left + popover.winfo_width()
+                and top <= event.y_root < top + popover.winfo_height()):
+            close_rules_popover()
+
+    popover.bind("<ButtonPress-1>", dismiss_outside)
+    popover.bind("<Escape>", lambda _: close_rules_popover())
+    popover.grab_set()
+    popover.focus_set()
 
 
 def refresh_steps_window():
@@ -894,7 +1105,7 @@ def _update_steps_window(*, show_text=False):
         steps_job = None
     count, steps = cleaning_rules.build_cleaning_steps_list(
         selected_source,
-        row_widget_refs,
+        column_rows,
         null_values=null_values_var.get(),
         case_insensitive=case_insensitive_var.get(),
         first_by=first_by_var.get(),
@@ -960,7 +1171,7 @@ def run_preview():
         return
 
     try:
-        full_sql = build_cleaning_sql()
+        plan = build_cleaning_plan()
     except Exception as e:
         messagebox.showwarning("Invalid Cleaning Configuration", str(e))
         return
@@ -973,10 +1184,11 @@ def run_preview():
     _set_upload_and_cancel_busy(True)
     status_label.configure(text="Calculating full dataset stats and generating 500-row preview...", text_color=STATUS_INFO)
 
+    cleaning_workers.begin_operation()
     threading.Thread(
         target=cleaning_workers.preview_worker,
         args=(
-            full_sql,
+            plan,
             include_unique,
             partial(root.after, 0, _display_worker_result, _on_preview_done),
             partial(root.after, 0, _on_worker_error),
@@ -1015,8 +1227,8 @@ def start_clean_and_export():
         return
 
     try:
-        full_sql = build_cleaning_sql()
-        kept_cols = [r["col"] for r in row_widget_refs if r["keep_var"].get()]
+        plan = build_cleaning_plan()
+        kept_cols = [r["col"] for r in column_rows if r["keep_var"].get()]
         limit_mode, limit_val = parse_export_limit()
     except Exception as e:
         messagebox.showwarning("Invalid Cleaning Configuration", str(e))
@@ -1061,10 +1273,11 @@ def start_clean_and_export():
     _set_upload_and_cancel_busy(True)
     status_label.configure(text=f"Streaming cleaned data to {os.path.basename(out_path)}...", text_color=STATUS_INFO)
 
+    cleaning_workers.begin_operation()
     threading.Thread(
         target=cleaning_workers.export_worker,
         args=(
-            full_sql,
+            plan,
             kept_cols,
             out_path,
             is_parquet,
@@ -1146,10 +1359,10 @@ def _wait_and_close():
         root.destroy()
 
 
-def build_cleaning_sql():
-    return cleaning_rules.build_cleaning_sql(
+def build_cleaning_plan():
+    return cleaning_rules.build_cleaning_plan(
         source_relation_sql,
-        row_widget_refs,
+        column_rows,
         dedup_whole_rows=row_dedup_var.get(),
         first_by=first_by_var.get(),
         dedup_mode=dedup_mode_var.get(),
@@ -1159,8 +1372,8 @@ def build_cleaning_sql():
 
 
 def render_preview(arrow_table, col_preview_stats):
-    return preview_table.render_treeview(
-        preview_tree,
+    return preview_table.render_preview_grid(
+        preview_grid,
         arrow_table,
         col_preview_stats,
         header_canvas=preview_header_canvas,
@@ -1185,35 +1398,18 @@ else:
     root = ctk.CTk()
 
 root.title("Data Cleaning Tool")
-root.geometry("1460x780")
-root.minsize(1240, 600)
+window_width = min(1680, max(1260, int(root.winfo_screenwidth() / root._get_window_scaling()) - 48))
+root.geometry(f"{window_width}x780")
+root.minsize(1260, 600)
 root.configure(fg_color=BG_WINDOW)
 root.protocol("WM_DELETE_WINDOW", on_window_close)
 
-# Dark TTK Styling for Treeview and PanedWindow
+# Dark TTK styling for the split pane
 ttk_style = ttk.Style(root)
 ttk_style.theme_use("clam")
 
-tree_font = tkfont.Font(family="Segoe UI", size=9)
-tree_row_height = max(24, tree_font.metrics("linespace") + 8)
-ttk_style.configure(
-    "Dark.Treeview",
-    background=BG_SURFACE,
-    fieldbackground=BG_SURFACE,
-    foreground=TEXT_PRIMARY,
-    bordercolor=BG_SURFACE,
-    lightcolor=BG_SURFACE,
-    darkcolor=BG_SURFACE,
-    borderwidth=0,
-    relief="flat",
-    rowheight=tree_row_height,
-    font=tree_font,
-)
-ttk_style.map(
-    "Dark.Treeview",
-    background=[("selected", ACCENT_BLUE)],
-    foreground=[("selected", "#ffffff")],
-)
+preview_cell_font = tkfont.Font(family="Segoe UI", size=9)
+preview_cell_height = max(24, preview_cell_font.metrics("linespace") + 8)
 ttk_style.configure("Dark.TPanedwindow", background=BG_WINDOW)
 ttk_style.configure(
     "Sash",
@@ -1484,12 +1680,9 @@ show_unique_chk = ctk.CTkCheckBox(
 )
 show_unique_chk.pack(side="left")
 
-row2 = ctk.CTkFrame(rules_bar, fg_color="transparent")
-row2.pack(fill="x", padx=12, pady=(0, 8))
-
 row_dedup_var = ctk.BooleanVar(value=False)
 row_dedup_chk = ctk.CTkCheckBox(
-    row2,
+    row1,
     text="Remove duplicate rows",
     variable=row_dedup_var,
     font=("Segoe UI", 11, "bold"),
@@ -1502,26 +1695,30 @@ row_dedup_chk = ctk.CTkCheckBox(
     text_color_disabled=TEXT_MUTED,
     state="disabled",
 )
-row_dedup_chk.pack(side="left", padx=(0, 16))
+row_dedup_chk.pack(side="left", padx=(16, 0))
 
+column_dedup_controls = ctk.CTkFrame(rules_bar, fg_color="transparent")
 ctk.CTkLabel(
-    row2, text="Deduplicate keeping first by:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY
+    column_dedup_controls, text="Dedup Col", font=("Segoe UI", 11, "bold"), text_color=TEXT_SECTION
+).pack(side="left", padx=(0, 12))
+ctk.CTkLabel(
+    column_dedup_controls, text="Deduplicate keeping", font=("Segoe UI", 11), text_color=TEXT_PRIMARY
 ).pack(side="left", padx=(0, 6))
-first_by_var = ctk.StringVar(value="By Order")
+first_by_var = ctk.StringVar(value=cleaning_rules.FIRST_OCCURRENCE)
 first_by_cb = _create_option_menu(
-    row2,
+    column_dedup_controls,
     variable=first_by_var,
-    values=["By Order"],
-    width=185,
+    values=[cleaning_rules.FIRST_OCCURRENCE],
+    width=230,
 )
 first_by_cb.pack(side="left", padx=(0, 16))
 
 ctk.CTkLabel(
-    row2, text="Column dedup mode:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY
+    column_dedup_controls, text="Column dedup mode", font=("Segoe UI", 11), text_color=TEXT_PRIMARY
 ).pack(side="left", padx=(0, 6))
 dedup_mode_var = ctk.StringVar(value="Composite Key")
 dedup_mode_cb = _create_option_menu(
-    row2,
+    column_dedup_controls,
     variable=dedup_mode_var,
     values=DEDUP_MODES,
     width=190,
@@ -1553,27 +1750,77 @@ table_container = ctk.CTkFrame(
 )
 main_paned.add(table_container, weight=3)
 
-rows_frame = ctk.CTkScrollableFrame(
-    table_container,
-    fg_color=BG_CARD,
-    corner_radius=6,
-    scrollbar_fg_color=BG_CARD,
-    scrollbar_button_color="#4a4e54",
-    scrollbar_button_hover_color="#5e646c",
+column_toolbar = ctk.CTkFrame(table_container, fg_color="transparent")
+column_toolbar.pack(fill="x", padx=10, pady=(7, 0))
+ctk.CTkLabel(column_toolbar, text="Find column", font=("Segoe UI", 11), text_color=TEXT_PRIMARY).pack(
+    side="left", padx=(0, 6),
 )
-rows_frame.pack(fill="both", expand=True, padx=4, pady=4)
+column_search_var = ctk.StringVar(value="")
+column_search_entry = row_entry(column_toolbar, column_search_var, 220)
+column_search_entry.pack(side="left")
+column_search_var.trace_add("write", filter_column_rows)
+_set_entry_state(column_search_entry, "disabled")
+reset_rules_btn = ctk.CTkButton(
+    column_toolbar, text="Reset cleaning settings", command=reset_cleaning_settings, width=155, height=26,
+    fg_color=BG_BUTTON, hover_color=BG_BUTTON_HOVER, text_color_disabled=TEXT_MUTED, state="disabled",
+)
+reset_rules_btn.pack(side="right")
+
+rules_viewport = ctk.CTkFrame(table_container, fg_color="transparent")
+rules_viewport.pack(fill="both", expand=True, padx=4, pady=4)
+rules_viewport.grid_rowconfigure(0, weight=1)
+rules_viewport.grid_columnconfigure(0, weight=1)
+
+rules_canvas = tk.Canvas(
+    rules_viewport, bg=BG_CARD, highlightthickness=0, bd=0, xscrollincrement=1, yscrollincrement=1,
+)
+rules_canvas.grid(row=0, column=0, padx=(6, 0), pady=6, sticky="nsew")
+rules_table = RulesTable(rules_canvas, rules_viewport._apply_widget_scaling)
+rules_y = ctk.CTkScrollbar(
+    rules_viewport, orientation="vertical", command=rules_canvas.yview, fg_color=BG_CARD,
+    button_color="#4a4e54", button_hover_color="#5e646c",
+)
+rules_y.grid(row=0, column=1, pady=6, sticky="ns")
+rules_x = ctk.CTkScrollbar(
+    rules_viewport, orientation="horizontal", command=rules_canvas.xview, fg_color=BG_CARD,
+    button_color="#4a4e54", button_hover_color="#5e646c",
+)
+rules_x.grid(row=1, column=0, sticky="ew", padx=6)
+rules_x.grid_remove()
 
 
-def _on_rules_linux_wheel(event):
-    if rows_frame.check_if_master_is_canvas(event.widget):
-        if rows_frame._parent_canvas.yview() != (0.0, 1.0):
-            step = -20 if event.num == 4 else 20
-            rows_frame._parent_canvas.yview("scroll", step, "units")
-        return "break"
+def _on_rules_xview_set(first, last):
+    rules_x.set(first, last)
+    if float(first) == 0.0 and float(last) == 1.0:
+        rules_x.grid_remove()
+    elif not rules_x.winfo_manager():
+        rules_x.grid()
 
 
-root.bind_all("<Button-4>", _on_rules_linux_wheel, add="+")
-root.bind_all("<Button-5>", _on_rules_linux_wheel, add="+")
+def _on_rules_yview_set(first, last):
+    rules_y.set(first, last)
+    rules_table.schedule_draw()
+
+
+rules_canvas.configure(xscrollcommand=_on_rules_xview_set, yscrollcommand=_on_rules_yview_set)
+
+
+def _on_rules_wheel(event):
+    if event.widget is not rules_canvas and not str(event.widget).startswith(f"{rules_canvas}."):
+        return
+    if event.num in (4, 5):
+        step = -20 if event.num == 4 else 20
+    elif root.tk.call("tk", "windowingsystem") == "win32":
+        step = -int(event.delta / 6)
+    else:
+        step = -event.delta
+    scroll = rules_canvas.xview_scroll if event.state & 1 else rules_canvas.yview_scroll
+    scroll(step, "units")
+    return "break"
+
+
+for _wheel_event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+    root.bind_all(_wheel_event, _on_rules_wheel, add="+")
 
 # Bottom Single Preview Pane (with Fast Canvas-Rendered Column Header Bar)
 preview_frame = ctk.CTkFrame(
@@ -1612,11 +1859,13 @@ preview_header_canvas = tk.Canvas(
 )
 preview_header_canvas.grid(row=1, column=0, sticky="ew", padx=(8, 0))
 
-preview_tree = ttk.Treeview(preview_frame, show="", style="Dark.Treeview")
+preview_grid = preview_table.PreviewGrid(
+    preview_frame, preview_cell_font, preview_cell_height, highlightthickness=0, bd=0, bg=BG_SURFACE,
+)
 preview_y = ctk.CTkScrollbar(
     preview_frame,
     orientation="vertical",
-    command=preview_tree.yview,
+    command=preview_grid.yview,
     fg_color=BG_CARD,
     button_color="#4a4e54",
     button_hover_color="#5e646c",
@@ -1630,46 +1879,38 @@ preview_x = ctk.CTkScrollbar(
 )
 
 
-def _on_preview_xscroll(*args):
-    if len(args) >= 3 and args[0] == "scroll" and args[2] == "units":
-        step = int(args[1]) * HSCROLL_UNIT_MULTIPLIER
-        preview_tree.xview("scroll", step, "units")
-    else:
-        preview_tree.xview(*args)
-    first, last = preview_tree.xview()
+def _on_preview_xview_set(first, last):
     preview_x.set(first, last)
     preview_header_canvas.xview_moveto(first)
+    preview_grid.schedule_draw()
 
 
-def _on_tree_xview_set(first, last):
-    preview_x.set(first, last)
-    preview_header_canvas.xview_moveto(first)
+def _on_preview_yview_set(first, last):
+    preview_y.set(first, last)
+    preview_grid.schedule_draw()
 
 
 def _on_preview_shift_mousewheel(event):
     if event.num == 4:
-        delta_units = -HSCROLL_UNIT_MULTIPLIER
+        delta = -PREVIEW_WHEEL_PIXELS
     elif event.num == 5:
-        delta_units = HSCROLL_UNIT_MULTIPLIER
+        delta = PREVIEW_WHEEL_PIXELS
     else:
-        direction = -1 if event.delta > 0 else 1
-        delta_units = direction * HSCROLL_UNIT_MULTIPLIER
-    preview_tree.xview_scroll(delta_units, "units")
-    first, last = preview_tree.xview()
-    preview_x.set(first, last)
-    preview_header_canvas.xview_moveto(first)
+        scale = 120 if root.tk.call("tk", "windowingsystem") == "win32" else 1
+        delta = round(-event.delta / scale * PREVIEW_WHEEL_PIXELS)
+    preview_grid.xview_scroll(delta, "units")
     return "break"
 
 
-preview_x.configure(command=_on_preview_xscroll)
-preview_tree.configure(yscrollcommand=preview_y.set, xscrollcommand=_on_tree_xview_set)
+preview_x.configure(command=preview_grid.xview)
+preview_grid.configure(yscrollcommand=_on_preview_yview_set, xscrollcommand=_on_preview_xview_set)
 
-for _preview_w in (preview_tree, preview_header_canvas):
+for _preview_w in (preview_grid, preview_header_canvas):
     _preview_w.bind("<Shift-MouseWheel>", _on_preview_shift_mousewheel)
     _preview_w.bind("<Shift-Button-4>", _on_preview_shift_mousewheel)
     _preview_w.bind("<Shift-Button-5>", _on_preview_shift_mousewheel)
 
-preview_tree.grid(row=2, column=0, sticky="nsew", padx=(8, 0))
+preview_grid.grid(row=2, column=0, sticky="nsew", padx=(8, 0))
 preview_y.grid(row=2, column=1, sticky="ns", padx=(2, 6))
 preview_x.grid(row=3, column=0, sticky="ew", padx=(8, 0), pady=(2, 6))
 preview_frame.grid_rowconfigure(2, weight=1)
@@ -1687,3 +1928,15 @@ status_label = ctk.CTkLabel(
     anchor="w",
 )
 status_label.pack(side="left")
+
+
+def _maximize_on_first_map(event):
+    if event.widget is root:
+        root.unbind("<Map>", startup_map_binding)
+        if root.tk.call("tk", "windowingsystem") == "x11":
+            root.attributes("-zoomed", True)
+        else:
+            root.state("zoomed")
+
+
+startup_map_binding = root.bind("<Map>", _maximize_on_first_map, add="+")

@@ -1,513 +1,496 @@
-import csv
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-import io
-import math
+import re
 
 if __package__:
-    from .duckdb_queries import make_unique_alias, quote_ident, quote_literal
+    from .duckdb_queries import (
+        classify_data_type, empty_collection_sql, is_numeric_category, make_unique_alias, quote_ident, quote_literal,
+    )
 else:
-    from duckdb_queries import make_unique_alias, quote_ident, quote_literal
+    from duckdb_queries import (
+        classify_data_type, empty_collection_sql, is_numeric_category, make_unique_alias, quote_ident, quote_literal,
+    )
+
+
+FIRST_OCCURRENCE = "First occurrence"
+KEEP_ORIGINAL = "Keep Original"
+CAST_TYPES = {
+    KEEP_ORIGINAL: None,
+    "Integer": "BIGINT",
+    "Float": "DOUBLE",
+    "Decimal": "DECIMAL(38, 10)",
+    "Boolean": "BOOLEAN",
+    "Date": "DATE",
+    "Timestamp": "TIMESTAMP",
+    "Text": "VARCHAR",
+}
+FILL_OPTIONS = ("None", "Constant", "Average", "Median", "Min", "Max", "Backward", "Forward")
+FORMATTED_CASTS = ("Date", "Timestamp")
+REPLACE_CATEGORIES = {"text", "integer", "float", "decimal", "temporal", "boolean"}
+QUOTED_TOKEN = r"'((?:''|\\'|[^'])*)'"
+QUOTED_VALUE = re.compile(QUOTED_TOKEN)
+SPACE = re.compile(r"\s*")
+
+
+def parse_quoted_values(text, label):
+    """Read single-quoted values, preserving their literal spaces and commas."""
+    items = []
+    pos = SPACE.match(text).end()
+    if pos == len(text):
+        return items
+    while True:
+        match = QUOTED_VALUE.match(text, pos)
+        if not match:
+            raise ValueError(f"{label}: use single quotes around each value, for example 'banana', 'test'.")
+        items.append(re.sub(r"''|\\'", "'", match[1]))
+        pos = SPACE.match(text, match.end()).end()
+        if pos == len(text):
+            return items
+        if text[pos] != ",":
+            raise ValueError(f"{label}: separate single-quoted values with commas.")
+        pos = SPACE.match(text, pos + 1).end()
 
 
 def parse_null_tokens(raw_text):
-    """Parse comma-separated custom null tokens."""
-    text = raw_text.strip()
-    if not text:
-        return []
-    reader = csv.reader(io.StringIO(text), skipinitialspace=True)
-    row = next(reader, [])
-    tokens = []
-    seen = set()
-    for item in row:
-        if item != "" and item not in seen:
-            seen.add(item)
-            tokens.append(item)
-    return tokens
+    return list(dict.fromkeys(parse_quoted_values(raw_text, "Null Values")))
 
 
 def parse_find_replace_pairs(col_name, find_raw, replace_raw):
-    """Parse comma-separated Find and Replace With inputs into ordered (find, replace) pairs."""
-    if find_raw == "":
-        return []
-
-    find_reader = csv.reader(io.StringIO(find_raw), skipinitialspace=True)
-    find_items = next(find_reader, [])
-    if not find_items:
-        return []
-
-    if any(item == "" for item in find_items):
+    find = parse_quoted_values(find_raw, f"Column '{col_name}', Find")
+    replace = parse_quoted_values(replace_raw, f"Column '{col_name}', Replace With")
+    if len(find) == 1 and not replace:
+        replace = [""]
+    if len(find) != len(replace):
         raise ValueError(
-            f"Column '{col_name}': Find values cannot be empty (check for trailing or double commas)."
+            f"Column '{col_name}': Find has {len(find)} value(s) and Replace With has "
+            f"{len(replace)}. Enter matching numbers of values."
+        )
+    return list(zip(find, replace))
+
+
+def row_value(row, key, default=False):
+    variable = row.get(key)
+    return variable.get() if variable is not None else default
+
+
+def output_type(row):
+    return CAST_TYPES[row_value(row, "cast_var", KEEP_ORIGINAL)] or row["duck_type"]
+
+
+def rule_applies(row, key):
+    category = row["category"]
+    if key == "ws_var":
+        return category == "text"
+    as_text = category == "text" or (
+        category in REPLACE_CATEGORIES and bool(row_value(row, "find_var", "").strip())
+    )
+    if key in ("lower_var", "upper_var"):
+        return as_text
+    if key == "empty_var":
+        return as_text or category == "list_or_map"
+    if key == "null_var":
+        return as_text or category in REPLACE_CATEGORIES
+    return True
+
+
+def date_dedup_options(rows):
+    options = {FIRST_OCCURRENCE: (None, "ASC")}
+    for row in rows:
+        if row_value(row, "keep_var") and classify_data_type(output_type(row)) == "temporal":
+            name = row["col"]
+            options[f"{name} (first)"] = (name, "ASC")
+            options[f"{name} (last)"] = (name, "DESC")
+    return options
+
+
+FILTER_TOKEN = re.compile(
+    rf"{QUOTED_TOKEN}|([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"|([a-zA-Z_][a-zA-Z_0-9]*)|(>=|<=|!=|<>|[=<>(),])"
+)
+
+
+@dataclass
+class Filter:
+    column: str
+    duck_type: str
+    sql: str
+    casts: tuple
+
+    def validate(self, con):
+        try:
+            if self.casts:
+                con.execute(f"SELECT {', '.join(self.casts)}").fetchall()
+            column = quote_ident(self.column)
+            con.execute(
+                f"EXPLAIN SELECT 1 FROM (SELECT NULL::{self.duck_type} AS {column}) WHERE {self.sql}"
+            ).fetchall()
+        except Exception as exc:
+            raise ValueError(f"Column '{self.column}', Filtering: {exc}") from exc
+
+
+class FilterParser:
+    """Parse predicates on the current column using SQL operators and literal values."""
+
+    def __init__(self, raw, name, duck_type):
+        self.column = quote_ident(name)
+        self.duck_type = duck_type
+        self.category = classify_data_type(duck_type)
+        self.casts = []
+        self.tokens = []
+        pos = 0
+        while pos < len(raw):
+            match = FILTER_TOKEN.match(raw, pos)
+            if not match:
+                raise ValueError(f"Unexpected input near {raw[pos:pos + 24]!r}.")
+            quoted, number, word, punctuation = match.groups()
+            if quoted is not None:
+                self.tokens.append(("string", quote_literal(quoted.replace("''", "'").replace("\\'", "'"))))
+            elif number is not None:
+                self.tokens.append(("number", number))
+            else:
+                self.tokens.append(("operator", word.upper() if word else punctuation))
+            pos = SPACE.match(raw, match.end()).end()
+        self.tokens.reverse()
+
+    def peek(self):
+        if self.tokens and self.tokens[-1][0] == "operator":
+            return self.tokens[-1][1]
+        return None
+
+    def take(self, *values):
+        if self.peek() in values:
+            return self.tokens.pop()[1]
+        return None
+
+    def expect(self, value):
+        if not self.take(value):
+            raise ValueError(f"Expected {value}.")
+
+    def literal(self, *, pattern=False):
+        if not self.tokens:
+            raise ValueError("Expected a literal value.")
+        kind, value = self.tokens.pop()
+        if pattern and kind != "string":
+            raise ValueError("LIKE expects a single-quoted pattern.")
+        if kind == "operator" and value not in {"TRUE", "FALSE", "NULL"}:
+            raise ValueError(f"Expected a literal value near {value!r}. Put text in single quotes.")
+        if kind == "string" and not pattern and self.category in REPLACE_CATEGORIES - {"text"}:
+            value = f"CAST({value} AS {self.duck_type})"
+            self.casts.append(value)
+        return value
+
+    def predicate(self):
+        if self.take("("):
+            expr = self.expression()
+            self.expect(")")
+            return f"({expr})"
+        if self.take("NOT"):
+            return f"NOT ({self.predicate()})"
+        col = self.column
+        if comparison := self.take(">", ">=", "<", "<=", "=", "!=", "<>"):
+            return f"{col} {comparison} {self.literal()}"
+        if self.take("IS"):
+            negated = "NOT " if self.take("NOT") else ""
+            self.expect("NULL")
+            return f"{col} IS {negated}NULL"
+        negated = "NOT " if self.take("NOT") else ""
+        if self.take("BETWEEN"):
+            low = self.literal()
+            self.expect("AND")
+            return f"{col} {negated}BETWEEN {low} AND {self.literal()}"
+        if self.take("IN"):
+            self.expect("(")
+            items = [self.literal()]
+            while self.take(","):
+                items.append(self.literal())
+            self.expect(")")
+            return f"{col} {negated}IN ({', '.join(items)})"
+        if self.take("LIKE"):
+            return f"{col} {negated}LIKE {self.literal(pattern=True)}"
+        raise ValueError("Enter a condition such as > 10, = 'Test', BETWEEN 1 AND 5, or IS NULL.")
+
+    def expression(self):
+        expr = [self.predicate()]
+        while conjunction := self.take("AND", "OR"):
+            expr.extend((conjunction, self.predicate()))
+        return " ".join(expr)
+
+
+def parse_filter(raw, name, duck_type):
+    try:
+        parser = FilterParser(raw, name, duck_type)
+        sql = parser.expression()
+        if parser.tokens:
+            raise ValueError("Unexpected input after the condition. Use AND or OR to join conditions.")
+        return Filter(name, duck_type, sql, tuple(dict.fromkeys(parser.casts)))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Column '{name}', Filtering: {exc}") from exc
+
+
+@dataclass
+class CleaningPlan:
+    columns: list
+    row_id: str
+    ctes: list
+    steps: list
+    filters: list
+    needs_sort: bool = False
+
+    def add(self, name, body, descriptions=(), *, may_reorder=False):
+        self.ctes.append((name, body))
+        self.steps.extend(descriptions)
+        self.needs_sort |= may_reorder
+
+    @property
+    def current(self):
+        return self.ctes[-1][0]
+
+    def sql(self, *, include_order_by=True):
+        ctes = ",\n".join(f"{name} AS (\n{body}\n)" for name, body in self.ctes)
+        # DuckDB preserves single-scan projection and filter order. Window
+        # functions can reorder the data, so restore source order after them.
+        order = f"\nORDER BY {self.row_id}" if include_order_by and self.needs_sort else ""
+        return f"WITH\n{ctes}\nSELECT {', '.join(self.columns)} FROM {self.current}{order}"
+
+    def validate(self, con):
+        for predicate in self.filters:
+            predicate.validate(con)
+
+
+def add_projection(plan, stage, changes, descriptions, *, may_reorder=False):
+    if changes:
+        columns = [f"{changes[col]} AS {col}" if col in changes else col for col in plan.columns]
+        plan.add(
+            stage, f"SELECT {', '.join(columns)}, {plan.row_id} FROM {plan.current}", descriptions,
+            may_reorder=may_reorder,
         )
 
-    if replace_raw == "":
-        if len(find_items) == 1:
-            replace_items = [""]
-        else:
-            raise ValueError(
-                f"Column '{col_name}': Find has {len(find_items)} values, so Replace With must also have "
-                f"{len(find_items)} comma-separated values."
-            )
-    else:
-        repl_reader = csv.reader(io.StringIO(replace_raw), skipinitialspace=True)
-        replace_items = next(repl_reader, [])
 
-    if len(find_items) != len(replace_items):
-        raise ValueError(
-            f"Column '{col_name}': Find has {len(find_items)} value(s) ({', '.join(find_items)}) "
-            f"but Replace With has {len(replace_items)} value(s). Counts must match in order."
-        )
-
-    return list(zip(find_items, replace_items))
+def integral_token(token):
+    try:
+        value = Decimal(token)
+    except InvalidOperation:
+        return False
+    return value.is_finite() and value == value.to_integral_value()
 
 
-def extract_numeric_null_literals(null_tokens, category, duck_type):
-    """Build SQL literal expressions for numeric tokens matching integer or float columns."""
-    sql_items = []
-    seen = set()
-    for tok in null_tokens:
-        cleaned = tok.strip()
-        if not cleaned:
-            continue
-        if category == "integer":
-            try:
-                dec = Decimal(cleaned)
-            except InvalidOperation:
-                continue
-            if not dec.is_finite() or dec != dec.to_integral_value():
-                continue
-            int_str = str(int(dec))
-            if int_str not in seen:
-                seen.add(int_str)
-                sql_items.append(f"TRY_CAST({quote_literal(int_str)} AS {duck_type})")
-        elif category == "float":
-            try:
-                fval = float(cleaned)
-            except ValueError:
-                continue
-            if not math.isfinite(fval):
-                continue
-            if cleaned not in seen:
-                seen.add(cleaned)
-                sql_items.append(f"TRY_CAST({quote_literal(cleaned)} AS {duck_type})")
-    return sql_items
+def null_mapping(column, duck_type, tokens, case_insensitive):
+    category = classify_data_type(duck_type)
+    conditions = []
+    if category == "text" and tokens:
+        target = f"lower({column})" if case_insensitive else column
+        literals = [quote_literal(token.lower() if case_insensitive else token) for token in tokens]
+        conditions.append(f"{target} IN ({', '.join(literals)})")
+    elif category in REPLACE_CATEGORIES - {"text"}:
+        if category == "float":
+            conditions.append(f"isnan({column})")
+        if tokens:
+            # Treat fractional tokens as distinct from integers instead of allowing
+            # DuckDB to round them when casting to the column's type.
+            if category == "integer":
+                tokens = [token for token in tokens if integral_token(token)]
+            if tokens:
+                literals = [f"TRY_CAST({quote_literal(token)} AS {duck_type})" for token in tokens]
+                conditions.append(f"{column} IN ({', '.join(literals)})")
+    if conditions:
+        return f"CASE WHEN {' OR '.join(conditions)} THEN NULL ELSE {column} END"
+    return None
 
 
-def build_cleaning_sql(
-    source_relation_sql,
-    row_widget_refs,
-    *,
-    dedup_whole_rows,
-    first_by,
-    dedup_mode,
-    null_values,
-    case_insensitive,
-    include_order_by=True,
+def build_cleaning_plan(
+    source_relation_sql, row_widget_refs, *, dedup_whole_rows, first_by, dedup_mode, null_values, case_insensitive
 ):
     if not source_relation_sql:
         raise ValueError("Please open a Parquet or CSV file first.")
-
-    # Every global and per-column operation operates strictly on selected ('Keep' checked) columns
-    kept_rows = [r for r in row_widget_refs if r["keep_var"].get()]
-    if not kept_rows:
+    rows = [row for row in row_widget_refs if row_value(row, "keep_var")]
+    if not rows:
         raise ValueError("Check at least one column under 'Keep' to include in the output.")
 
-    all_col_names = [r["col"] for r in kept_rows]
-    row_id_alias = quote_ident(make_unique_alias("__duckclean_row_id_9f8e7d", all_col_names))
-    dup_comp_alias = quote_ident(make_unique_alias("__duckclean_dup_comp_9f8e7d", all_col_names))
-    dup_full_alias = quote_ident(make_unique_alias("__duckclean_dup_full_9f8e7d", all_col_names))
+    names = [row["col"] for row in rows]
+    row_id = quote_ident(make_unique_alias("_row_id", [row["col"] for row in row_widget_refs]))
+    columns = [quote_ident(name) for name in names]
+    selected = ", ".join(columns)
+    steps = [f"Select all {len(rows)} columns"] if len(rows) == len(row_widget_refs) else [
+        f"Keep {len(rows)} of {len(row_widget_refs)} columns: {', '.join(names)}"
+    ]
+    plan = CleaningPlan(columns, row_id, [], steps, [])
+    plan.add("source_rows", f"SELECT {selected}, row_number() OVER () AS {row_id} FROM {source_relation_sql}")
 
-    dedup_col_names = [r["col"] for r in kept_rows if r["dedup_var"].get()]
-    drop_null_rows = [r for r in kept_rows if r["drop_null_var"].get()]
-    first_by = first_by.strip() or "By Order"
-    dedup_mode = dedup_mode.strip() or "Composite Key"
+    # Each stage records its SQL and display text together.
+    types = dict(zip(columns, (row["duck_type"] for row in rows)))
+    changes = {}
+    for row, col in zip(rows, columns):
+        if row_value(row, "ws_var") and rule_applies(row, "ws_var"):
+            normalized = f"replace(replace({col}, chr(13) || chr(10), chr(10)), chr(13), chr(10))"
+            spaced = f"regexp_replace({normalized}, '[ \t]+', ' ', 'g')"
+            changes[col] = f"regexp_replace({spaced}, '^\\s+|\\s+$', '', 'g')"
+    add_projection(plan, "whitespace", changes, [f"Normalize whitespace in {', '.join(changes)}"])
 
-    kept_date_cols = [r["col"] for r in kept_rows if r["category"] == "temporal"]
-    use_specific_date = first_by != "By Order" and first_by in kept_date_cols
-
-    if use_specific_date:
-        order_clause = f"{quote_ident(first_by)} ASC NULLS LAST, {row_id_alias} ASC"
-    else:
-        order_clause = f"{row_id_alias} ASC"
-
-    # Exclude the specific chosen date column from duplicate comparison keys when deduplicating by it
-    if dedup_col_names:
-        if use_specific_date:
-            effective_dedup_cols = [c for c in dedup_col_names if c != first_by]
-            if not effective_dedup_cols:
-                raise ValueError(
-                    f"'{first_by}' is excluded from duplicate rules when deduplicating by '{first_by}'. "
-                    "Select at least one other column for Dedup Col."
-                )
-        else:
-            effective_dedup_cols = dedup_col_names
-    else:
-        effective_dedup_cols = []
-
-    if dedup_whole_rows:
-        if use_specific_date:
-            non_date_kept_idents = [quote_ident(r["col"]) for r in kept_rows if r["col"] != first_by]
-            if not non_date_kept_idents:
-                raise ValueError(f"Cannot deduplicate rows ignoring '{first_by}' when no other columns are selected.")
-            full_row_partition_list = ", ".join(non_date_kept_idents)
-        else:
-            full_row_partition_list = ", ".join(quote_ident(r["col"]) for r in kept_rows)
-    else:
-        full_row_partition_list = ""
-
-    # Track effective category per selected column across sequential CTE stages
-    eff_categories = {r["col"]: r["category"] for r in kept_rows}
-
-    null_tokens = parse_null_tokens(null_values)
-
-    kept_idents = [quote_ident(r["col"]) for r in kept_rows]
-    kept_select_list = ", ".join(kept_idents)
-
-    # CTE 1: Base stream containing ONLY selected columns
-    cte_base = (
-        f"base AS (\n"
-        f"    SELECT {kept_select_list}, row_number() OVER () AS {row_id_alias}\n"
-        f"    FROM {source_relation_sql}\n"
-        f")"
-    )
-
-    # CTE 2: Whitespace canonicalization (only on selected text columns)
-    ws_exprs = []
-    for r in kept_rows:
-        col = r["col"]
-        q_col = quote_ident(col)
-        if r["ws_var"].get() and eff_categories[col] == "text":
-            norm_lf = f"replace(replace({q_col}, chr(13) || chr(10), chr(10)), chr(13), chr(10))"
-            collapse_spaces = f"regexp_replace({norm_lf}, '[ \\t]+', ' ', 'g')"
-            trimmed = f"regexp_replace({collapse_spaces}, '^\\s+|\\s+$', '', 'g')"
-            ws_exprs.append(f"{trimmed} AS {q_col}")
-        else:
-            ws_exprs.append(q_col)
-    cte_ws = f"step_ws AS (\n    SELECT {', '.join(ws_exprs)}, {row_id_alias}\n    FROM base\n)"
-
-    # CTE 3: Per-column ordered multi-value Find & Replace (only on selected columns)
-    replace_exprs = []
-    for r in kept_rows:
-        col = r["col"]
-        q_col = quote_ident(col)
-        find_val = r["find_var"].get()
-        repl_val = r["replace_var"].get()
-        pairs = parse_find_replace_pairs(col, find_val, repl_val)
+    changes = {}
+    replacements = []
+    for row, col in zip(rows, columns):
+        pairs = parse_find_replace_pairs(row["col"], row_value(row, "find_var", ""), row_value(row, "replace_var", ""))
         if pairs:
-            cat = eff_categories[col]
-            if cat == "text":
-                expr = q_col
-                for f_tok, r_tok in pairs:
-                    expr = f"replace({expr}, {quote_literal(f_tok)}, {quote_literal(r_tok)})"
-                replace_exprs.append(f"{expr} AS {q_col}")
-            elif cat in ("integer", "float", "temporal", "boolean"):
-                expr = f"CAST({q_col} AS VARCHAR)"
-                for f_tok, r_tok in pairs:
-                    expr = f"replace({expr}, {quote_literal(f_tok)}, {quote_literal(r_tok)})"
-                replace_exprs.append(
-                    f"CASE WHEN {q_col} IS NULL THEN NULL ELSE {expr} END AS {q_col}"
-                )
-                eff_categories[col] = "text"
-            else:
-                raise ValueError(
-                    f"Text replacement is not supported on column '{col}' ({r['display_type']})."
-                )
-        else:
-            replace_exprs.append(q_col)
-    cte_replace = f"step_replace AS (\n    SELECT {', '.join(replace_exprs)}, {row_id_alias}\n    FROM step_ws\n)"
-
-    # CTE 4: Lowercase / Uppercase conversion (only on selected text columns)
-    case_exprs = []
-    for r in kept_rows:
-        col = r["col"]
-        q_col = quote_ident(col)
-        cat = eff_categories[col]
-        if cat == "text" and r["lower_var"].get():
-            case_exprs.append(f"lower({q_col}) AS {q_col}")
-        elif cat == "text" and r["upper_var"].get():
-            case_exprs.append(f"upper({q_col}) AS {q_col}")
-        else:
-            case_exprs.append(q_col)
-    cte_case = f"step_case AS (\n    SELECT {', '.join(case_exprs)}, {row_id_alias}\n    FROM step_replace\n)"
-
-    # CTE 5: Null-value string / numeric / NaN mapping -> NULL (only on selected columns)
-    null_exprs = []
-    if null_tokens:
-        if case_insensitive:
-            lowered_literals = ", ".join(quote_literal(s.lower()) for s in null_tokens)
-        else:
-            exact_literals = ", ".join(quote_literal(s) for s in null_tokens)
-
-    lowered_token_set = {t.strip().lower() for t in null_tokens}
-
-    for r in kept_rows:
-        col = r["col"]
-        q_col = quote_ident(col)
-        cat = eff_categories[col]
-        if r["null_var"].get():
-            if cat == "float":
-                conds = [f"isnan({q_col})"]
-                if any(tok in lowered_token_set for tok in ("inf", "+inf", "infinity", "+infinity")):
-                    conds.append(f"(isinf({q_col}) AND {q_col} > 0)")
-                if any(tok in lowered_token_set for tok in ("-inf", "-infinity")):
-                    conds.append(f"(isinf({q_col}) AND {q_col} < 0)")
-                num_literals = extract_numeric_null_literals(null_tokens, "float", r["duck_type"])
-                if num_literals:
-                    conds.append(f"{q_col} IN ({', '.join(num_literals)})")
-                null_exprs.append(f"CASE WHEN {' OR '.join(conds)} THEN NULL ELSE {q_col} END AS {q_col}")
-            elif cat == "integer":
-                num_literals = extract_numeric_null_literals(null_tokens, "integer", r["duck_type"])
-                if num_literals:
-                    null_exprs.append(
-                        f"CASE WHEN {q_col} IN ({', '.join(num_literals)}) THEN NULL ELSE {q_col} END AS {q_col}"
-                    )
+            if row["category"] not in REPLACE_CATEGORIES:
+                raise ValueError(f"Column '{row['col']}': Find and Replace requires text, numeric, Boolean, or date/time values.")
+            expr = col if row["category"] == "text" else f"CAST({col} AS VARCHAR)"
+            for find, replace in pairs:
+                if find == "":
+                    expr = f"CASE {expr} WHEN '' THEN {quote_literal(replace)} ELSE {expr} END"
                 else:
-                    null_exprs.append(q_col)
-            elif cat == "text" and null_tokens:
-                if case_insensitive:
-                    null_exprs.append(
-                        f"CASE WHEN {q_col} IS NULL OR lower({q_col}) IN ({lowered_literals}) THEN NULL ELSE {q_col} END AS {q_col}"
-                    )
-                else:
-                    null_exprs.append(
-                        f"CASE WHEN {q_col} IS NULL OR {q_col} IN ({exact_literals}) THEN NULL ELSE {q_col} END AS {q_col}"
-                    )
-            else:
-                null_exprs.append(q_col)
-        else:
-            null_exprs.append(q_col)
-    cte_null = f"step_null AS (\n    SELECT {', '.join(null_exprs)}, {row_id_alias}\n    FROM step_case\n)"
+                    expr = f"replace({expr}, {quote_literal(find)}, {quote_literal(replace)})"
+            changes[col] = expr
+            types[col] = "VARCHAR"
+            pairs_desc = ", ".join(f"{quote_literal(find)} → {quote_literal(replace)}" for find, replace in pairs)
+            replacements.append(f"{col} ({pairs_desc})")
+    add_projection(plan, "replaced", changes, [f"Find and replace in {', '.join(replacements)}"])
 
-    # CTE 6: Empty list/map or blank string collapsing -> NULL (only on selected columns)
-    empty_exprs = []
-    for r in kept_rows:
-        col = r["col"]
-        q_col = quote_ident(col)
-        cat = eff_categories[col]
-        if r["empty_var"].get():
-            if cat == "list_or_map":
-                empty_exprs.append(f"CASE WHEN {q_col} IS NULL OR len({q_col}) = 0 THEN NULL ELSE {q_col} END AS {q_col}")
-            elif cat == "text":
-                empty_exprs.append(
-                    f"CASE WHEN {q_col} IS NULL OR regexp_matches({q_col}, '^(\\s*|\\[\\s*\\]|\\{{\\s*\\}})$') THEN NULL ELSE {q_col} END AS {q_col}"
-                )
-            else:
-                empty_exprs.append(q_col)
-        else:
-            empty_exprs.append(q_col)
-    cte_empty = f"step_empty AS (\n    SELECT {', '.join(empty_exprs)}, {row_id_alias}\n    FROM step_null\n)"
+    tokens = parse_null_tokens(null_values)
+    changes = {}
+    empty_cols = []
+    null_cols = []
+    for row, col in zip(rows, columns):
+        tests = []
+        category = classify_data_type(types[col])
+        if row_value(row, "empty_var"):
+            if category == "text":
+                tests.append(f"regexp_matches({col}, '^(\\s*|\\[\\s*\\]|\\{{\\s*\\}})$')")
+            elif category == "list_or_map":
+                tests.append(empty_collection_sql(col, types[col]))
+            if tests:
+                empty_cols.append(col)
+        expr = col if not tests else f"CASE WHEN {tests[0]} THEN NULL ELSE {col} END"
+        if row_value(row, "null_var") and (mapped := null_mapping(expr, types[col], tokens, case_insensitive)):
+            expr = mapped
+            null_cols.append(col)
+        if expr != col:
+            changes[col] = expr
+    descriptions = []
+    if empty_cols:
+        descriptions.append(f"Convert empty values to NULL in {', '.join(empty_cols)}")
+    if null_cols:
+        tokens_desc = ", ".join(map(quote_literal, tokens))
+        sensitivity = "case-insensitive" if case_insensitive else "case-sensitive"
+        descriptions.append(f"Map null values [{tokens_desc}] to NULL in {', '.join(null_cols)} ({sensitivity})")
+    add_projection(plan, "null_mapped", changes, descriptions)
 
-    ctes = [cte_base, cte_ws, cte_replace, cte_case, cte_null, cte_empty]
-    current_cte = "step_empty"
+    changes = {}
+    for row, col in zip(rows, columns):
+        if types[col] == "VARCHAR":
+            if row_value(row, "lower_var"):
+                changes[col] = f"lower({col})"
+            elif row_value(row, "upper_var"):
+                changes[col] = f"upper({col})"
+    add_projection(plan, "case_adjusted", changes, [f"Apply {', '.join(changes.values())}"])
 
-    # CTE 7: Drop rows if any selected column with 'Drop if NULL' contains NULL
-    if drop_null_rows:
-        not_null_conds = [f"{quote_ident(r['col'])} IS NOT NULL" for r in drop_null_rows]
-        ctes.append(
-            f"step_filtered AS (\n"
-            f"    SELECT {kept_select_list}, {row_id_alias}\n"
-            f"    FROM {current_cte}\n"
-            f"    WHERE {' AND '.join(not_null_conds)}\n"
-            f")"
-        )
-        current_cte = "step_filtered"
+    changes = {}
+    casts = []
+    for row, col in zip(rows, columns):
+        target = output_type(row)
+        choice = row_value(row, "cast_var", KEEP_ORIGINAL)
+        fmt = row_value(row, "date_format_var", "")
+        if choice != KEEP_ORIGINAL or types[col] != target:
+            expr = col
+            if fmt and choice in FORMATTED_CASTS:
+                expr = f"try_strptime(CAST({col} AS VARCHAR), {quote_literal(fmt)})"
+            changes[col] = f"TRY_CAST({expr} AS {target})"
+            types[col] = target
+            fmt_desc = f" with format {quote_literal(fmt)}" if expr != col else ""
+            casts.append(f"{col} to {target}{fmt_desc}")
+    add_projection(plan, "type_cast", changes, [f"Cast {', '.join(casts)}"])
 
-    # CTE 8a: Column deduplication (Composite Key OR Sequential Per-Column passes on selected columns)
-    if effective_dedup_cols:
-        if dedup_mode == "Per Column (Sequential)":
-            for idx, col_name in enumerate(effective_dedup_cols):
-                q_col = quote_ident(col_name)
-                step_alias = quote_ident(make_unique_alias(f"__duckclean_dup_col_{idx}_9f8e7d", all_col_names))
-                ranked_cte = f"step_dedup_col_{idx}"
-                kept_cte = f"step_dedup_col_{idx}_kept"
-                ctes.append(
-                    f"{ranked_cte} AS (\n"
-                    f"    SELECT {kept_select_list}, {row_id_alias},\n"
-                    f"           row_number() OVER (PARTITION BY {q_col} ORDER BY {order_clause}) AS {step_alias}\n"
-                    f"    FROM {current_cte}\n"
-                    f")"
-                )
-                ctes.append(
-                    f"{kept_cte} AS (\n"
-                    f"    SELECT {kept_select_list}, {row_id_alias}\n"
-                    f"    FROM {ranked_cte}\n"
-                    f"    WHERE {step_alias} = 1\n"
-                    f")"
-                )
-                current_cte = kept_cte
-        else:
-            dedup_key_list = ", ".join(quote_ident(c) for c in effective_dedup_cols)
-            ctes.append(
-                f"step_dedup_cols AS (\n"
-                f"    SELECT {kept_select_list}, {row_id_alias},\n"
-                f"           row_number() OVER (PARTITION BY {dedup_key_list} ORDER BY {order_clause}) AS {dup_comp_alias}\n"
-                f"    FROM {current_cte}\n"
-                f")"
+    conditions = []
+    for row, col in zip(rows, columns):
+        if raw := row_value(row, "filter_var", "").strip():
+            predicate = parse_filter(raw, row["col"], types[col])
+            plan.filters.append(predicate)
+            conditions.append(f"({predicate.sql})")
+        if row_value(row, "drop_null_var"):
+            conditions.append(f"{col} IS NOT NULL")
+    if conditions:
+        where = " AND ".join(conditions)
+        plan.add("filtered", f"SELECT * FROM {plan.current} WHERE {where}", [f"Filter rows where {where}"])
+
+    changes = {}
+    fills = []
+    uses_window = False
+    for row, col in zip(rows, columns):
+        choice = row_value(row, "fill_var", "None")
+        if choice == "None":
+            continue
+        uses_window |= choice != "Constant"
+        if choice == "Constant":
+            value = row_value(row, "constant_var", "")
+            fallback = f"TRY_CAST({quote_literal(value)} AS {types[col]})"
+            fills.append(f"{col} with {quote_literal(value)}")
+        elif choice in ("Forward", "Backward"):
+            fn, frame = (
+                ("last_value", "UNBOUNDED PRECEDING AND CURRENT ROW") if choice == "Forward"
+                else ("first_value", "CURRENT ROW AND UNBOUNDED FOLLOWING")
             )
-            ctes.append(
-                f"step_dedup_cols_kept AS (\n"
-                f"    SELECT {kept_select_list}, {row_id_alias}\n"
-                f"    FROM step_dedup_cols\n"
-                f"    WHERE {dup_comp_alias} = 1\n"
-                f")"
-            )
-            current_cte = "step_dedup_cols_kept"
+            fallback = f"{fn}({col} IGNORE NULLS) OVER (ORDER BY {row_id} ROWS BETWEEN {frame})"
+            fills.append(f"{col} using {choice.lower()} fill")
+        else:
+            if choice in ("Average", "Median") and not is_numeric_category(classify_data_type(types[col])):
+                raise ValueError(f"Column '{row['col']}': {choice} fill requires a numeric type.")
+            fn = {"Average": "avg", "Median": "median", "Min": "min", "Max": "max"}[choice]
+            fallback = f"{fn}({col}) OVER ()"
+            fills.append(f"{col} using {choice.lower()}")
+        changes[col] = f"coalesce({col}, {fallback})"
+    add_projection(plan, "filled", changes, [f"Fill NULLs in {', '.join(fills)}"], may_reorder=uses_window)
 
-    # CTE 8b: Full-row deduplication across selected columns (excluding the chosen date column when ordering by it)
+    key_names = [row["col"] for row in rows if row_value(row, "dedup_var")]
+    if key_names:
+        date_name, direction = date_dedup_options(rows).get(first_by, (None, "ASC"))
+        keys = [quote_ident(name) for name in key_names if name != date_name]
+        if not keys:
+            raise ValueError(f"Select another Dedup Col besides the ordering column '{date_name}'.")
+        order = f"{quote_ident(date_name)} {direction} NULLS LAST, {row_id}" if date_name is not None else row_id
+        keeping = first_by if date_name is not None else FIRST_OCCURRENCE
+        groups = [[key] for key in keys] if dedup_mode == "Per Column (Sequential)" else [keys]
+        for index, group in enumerate(groups):
+            nulls = " OR ".join(f"{key} IS NULL" for key in group)
+            partition = ", ".join([*group, f"CASE WHEN {nulls} THEN {row_id} END"])
+            plan.add(
+                f"dedup_key_{index}",
+                f"SELECT * FROM {plan.current} QUALIFY row_number() OVER (PARTITION BY {partition} ORDER BY {order}) = 1",
+                [f"Deduplicate {', '.join(group)}, keeping {keeping.lower() if date_name is None else keeping}"],
+                may_reorder=True,
+            )
     if dedup_whole_rows:
-        ctes.append(
-            f"step_dedup_full AS (\n"
-            f"    SELECT {kept_select_list}, {row_id_alias},\n"
-            f"           row_number() OVER (PARTITION BY {full_row_partition_list} ORDER BY {order_clause}) AS {dup_full_alias}\n"
-            f"    FROM {current_cte}\n"
-            f")"
+        plan.add(
+            "dedup_rows",
+            f"SELECT * FROM {plan.current} QUALIFY row_number() OVER (PARTITION BY {selected} ORDER BY {row_id}) = 1",
+            ["Remove duplicate full rows, keeping the first occurrence"],
+            may_reorder=True,
         )
-        ctes.append(
-            f"step_dedup_full_kept AS (\n"
-            f"    SELECT {kept_select_list}, {row_id_alias}\n"
-            f"    FROM step_dedup_full\n"
-            f"    WHERE {dup_full_alias} = 1\n"
-            f")"
-        )
-        current_cte = "step_dedup_full_kept"
+    return plan
 
-    order_tail = f"\nORDER BY {row_id_alias} ASC" if include_order_by else ""
-    final_select = f"SELECT {kept_select_list}\nFROM {current_cte}{order_tail}"
-    return f"WITH\n{',\n'.join(ctes)}\n{final_select}"
+
+def build_cleaning_sql(source_relation_sql, row_widget_refs, *, include_order_by=True, **settings):
+    return build_cleaning_plan(source_relation_sql, row_widget_refs, **settings).sql(include_order_by=include_order_by)
 
 
 def build_cleaning_steps_list(
-    selected_source,
-    row_widget_refs,
-    *,
-    null_values,
-    case_insensitive,
-    first_by,
-    dedup_mode,
-    dedup_whole_rows,
-    export_limit_mode,
-    export_limit_value,
-    output_format,
+    selected_source, row_widget_refs, *, export_limit_mode, export_limit_value, output_format, **settings
 ):
-    """Return (active_transform_count, ordered_step_strings) matching build_cleaning_sql() order."""
     if not selected_source or not row_widget_refs:
         return 0, []
-
-    kept_rows = [r for r in row_widget_refs if r["keep_var"].get()]
-    if not kept_rows:
-        return 0, ["Warning: No columns are selected under 'Keep'."]
-
-    steps = []
-    transform_count = 0
-
-    # Step 1: Base stream & column projection
-    if len(kept_rows) == len(row_widget_refs):
-        steps.append(f"Select all {len(kept_rows)} columns")
+    try:
+        plan = build_cleaning_plan("__source__", row_widget_refs, **settings)
+    except ValueError as exc:
+        return 0, [str(exc)]
+    steps = list(plan.steps)
+    if plan.needs_sort:
+        steps.append("Restore original row order")
+    count = len(plan.steps) - int(all(row_value(row, "keep_var") for row in row_widget_refs))
+    limit = export_limit_value.strip() or "X"
+    if export_limit_mode == "First X Rows":
+        steps.append(f"Export first {limit} rows as {output_format}")
+        count += 1
+    elif export_limit_mode == "Random Sample (%)":
+        steps.append(f"Export approximately {limit}% of rows at random as {output_format}")
+        count += 1
     else:
-        kept_names = ", ".join(r["col"] for r in kept_rows)
-        steps.append(f"Keep {len(kept_rows)} of {len(row_widget_refs)} columns: {kept_names}")
-        transform_count += 1
-
-    sim_categories = {r["col"]: r["category"] for r in kept_rows}
-
-    # Step 2 (CTE step_ws): Whitespace canonicalization
-    ws_cols = [r["col"] for r in kept_rows if r["ws_var"].get() and sim_categories[r["col"]] == "text"]
-    if ws_cols:
-        steps.append(f"Trim & normalize whitespace in column(s): {', '.join(ws_cols)}")
-        transform_count += 1
-
-    # Step 3 (CTE step_replace): Multi-value ordered Find & Replace
-    replace_items_desc = []
-    for r in kept_rows:
-        col = r["col"]
-        find_val = r["find_var"].get()
-        repl_val = r["replace_var"].get()
-        if find_val != "":
-            try:
-                pairs = parse_find_replace_pairs(col, find_val, repl_val)
-                pair_str = ", ".join(f"'{f}' -> '{rep}'" for f, rep in pairs)
-                replace_items_desc.append(f"{col} ({pair_str})")
-            except ValueError as err:
-                replace_items_desc.append(f"{col} [Invalid pairs: {err}]")
-            if sim_categories[col] in ("integer", "float", "temporal", "boolean"):
-                sim_categories[col] = "text"
-
-    if replace_items_desc:
-        steps.append(f"Find and replace in column(s): {'; '.join(replace_items_desc)}")
-        transform_count += 1
-
-    # Step 4 (CTE step_case): Lowercase / Uppercase
-    lower_cols = [r["col"] for r in kept_rows if sim_categories[r["col"]] == "text" and r["lower_var"].get()]
-    if lower_cols:
-        steps.append(f"Convert to lowercase in column(s): {', '.join(lower_cols)}")
-        transform_count += 1
-
-    upper_cols = [r["col"] for r in kept_rows if sim_categories[r["col"]] == "text" and r["upper_var"].get()]
-    if upper_cols:
-        steps.append(f"Convert to uppercase in column(s): {', '.join(upper_cols)}")
-        transform_count += 1
-
-    # Step 5 (CTE step_null): Null values -> NULL
-    null_cols = [r["col"] for r in kept_rows if r["null_var"].get()]
-    if null_cols:
-        tokens_str = null_values.strip() or "(none)"
-        case_str = "case-insensitive" if case_insensitive else "case-sensitive"
-        steps.append(f"Convert null values [{tokens_str}] ({case_str}) to NULL in column(s): {', '.join(null_cols)}")
-        transform_count += 1
-
-    # Step 6 (CTE step_empty): Empty -> NULL
-    empty_cols = [r["col"] for r in kept_rows if r["empty_var"].get()]
-    if empty_cols:
-        steps.append(f"Convert empty/blank values to NULL in column(s): {', '.join(empty_cols)}")
-        transform_count += 1
-
-    # Step 7 (CTE step_filtered): Drop rows if NULL
-    drop_null_cols = [r["col"] for r in kept_rows if r["drop_null_var"].get()]
-    if drop_null_cols:
-        steps.append(f"Drop rows if NULL in column(s): {', '.join(drop_null_cols)}")
-        transform_count += 1
-
-    # Step 8 (CTE step_dedup_cols): Per-column / composite key deduplication
-    first_by = first_by.strip() or "By Order"
-    kept_date_cols = [r["col"] for r in kept_rows if r["category"] == "temporal"]
-    use_specific_date = first_by != "By Order" and first_by in kept_date_cols
-    order_desc = f"keeping first by '{first_by}' ascending" if use_specific_date else "keeping first by original row order"
-
-    dedup_col_names = [r["col"] for r in kept_rows if r["dedup_var"].get()]
-    if dedup_col_names:
-        effective_dedup_cols = [c for c in dedup_col_names if c != first_by] if use_specific_date else dedup_col_names
-        if effective_dedup_cols:
-            if dedup_mode == "Per Column (Sequential)":
-                for col_name in effective_dedup_cols:
-                    steps.append(f"Deduplicate column '{col_name}' ({order_desc})")
-                    transform_count += 1
-            else:
-                steps.append(f"Deduplicate by composite key ({', '.join(effective_dedup_cols)}) ({order_desc})")
-                transform_count += 1
-        else:
-            steps.append(f"Warning: '{first_by}' is excluded from Dedup Col when ordering by '{first_by}'")
-
-    # Step 9 (CTE step_dedup_full): Full-row deduplication
-    if dedup_whole_rows:
-        if use_specific_date:
-            steps.append(f"Remove duplicate full rows across selected columns excluding '{first_by}' ({order_desc})")
-        else:
-            steps.append(f"Remove duplicate full rows across selected columns ({order_desc})")
-        transform_count += 1
-
-    # Step 10: Final sort & export stage
-    steps.append("Restore original row order")
-
-    limit_mode = export_limit_mode.strip() or "All Rows"
-    limit_val = export_limit_value.strip()
-    fmt = output_format
-    if limit_mode == "First X Rows":
-        steps.append(f"Export first {limit_val or 'X'} rows as {fmt}")
-        transform_count += 1
-    elif limit_mode == "Random Sample (%)":
-        steps.append(f"Export ~{limit_val or 'X'}% random sample as {fmt}")
-        transform_count += 1
-    else:
-        steps.append(f"Export all cleaned rows as {fmt}")
-
-    return transform_count, steps
+        steps.append(f"Export all cleaned rows as {output_format}")
+    return count, steps
