@@ -1,21 +1,22 @@
+from dataclasses import dataclass, field
 from functools import partial
 import os
 from queue import Empty, SimpleQueue
 import threading
-from time import perf_counter
+import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 if __package__:
-    from .column_types import BEST_DATA_TYPES, column_options_kind, infer_column_type, parse_column_conversion
+    from .column_types import BEST_DATA_TYPES, ColumnSuggestion, column_options_kind, infer_column_type, parse_column_conversion
     from .data_sources import ARCHIVE_EXTENSIONS, DATA_EXTENSIONS
-    from .parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path
+    from .parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path, get_source_stem
     from .tabular_reader import inspect_source, suggest_float_types
 else:
-    from column_types import BEST_DATA_TYPES, column_options_kind, infer_column_type, parse_column_conversion
+    from column_types import BEST_DATA_TYPES, ColumnSuggestion, column_options_kind, infer_column_type, parse_column_conversion
     from data_sources import ARCHIVE_EXTENSIONS, DATA_EXTENSIONS
-    from parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path
+    from parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path, get_source_stem
     from tabular_reader import inspect_source, suggest_float_types
 
 
@@ -86,29 +87,36 @@ OPTION_PLACEHOLDERS = {
     "decimal": "(precision, scale)",
 }
 OPTION_WIDTH = 166
+ROW_HEIGHT = 30
+HEADER_HEIGHT = 32
+COLUMN_STARTS = [0]
+for column, (_, width) in enumerate(COLUMN_LAYOUT):
+    COLUMN_STARTS.append(COLUMN_STARTS[-1] + width + (8 if column < 2 else 12))
 
 selected_source = None
 sampled_df = None
-row_widget_refs = []  # Ordered list of row dicts (single source of truth for order & controls)
+column_rows = []
 cancel_event = threading.Event()
 is_converting = False
 is_loading = False
 filter_job = None
-row_state_job = None
 
 
-def run_ui_batches(work, is_current=lambda: True):
-    """Yield to Tk between slices of widget work."""
-    def advance():
-        if not is_current():
-            return
-        deadline = perf_counter() + 0.012
-        for _ in work:
-            if perf_counter() >= deadline:
-                root.after(1, advance)
-                return
+@dataclass(eq=False, slots=True)
+class ColumnSettings:
+    col: str
+    sample_text: str
+    suggestion: ColumnSuggestion
+    position: int
+    data_type: str
+    keep: bool = True
+    rename: str = ""
+    options: dict[str, str] = field(default_factory=dict)
 
-    root.after(1, advance)
+
+def _set_control_state(widget, state):
+    if widget.cget("state") != state:
+        widget.configure(state=state)
 
 
 def _set_button_state(btn, state, *, active_fg=BG_BUTTON, active_hover=BG_BUTTON_HOVER, active_border=BORDER_INPUT):
@@ -147,20 +155,6 @@ def _set_entry_state(entry, state):
             border_color=BORDER_DISABLED,
             text_color=TEXT_MUTED,
         )
-
-
-def _set_row_edit_state(row, state):
-    _set_entry_state(row["rename_entry"], state)
-    if row["type_combo"].cget("state") != state:
-        row["type_combo"].configure(state=state)
-    if row["option_entry"] is not None:
-        _set_entry_state(row["option_entry"], state)
-
-
-def _set_row_keep_visuals(row, keep_state):
-    row["col_label"].configure(text_color=TEXT_PRIMARY if keep_state else TEXT_MUTED)
-    row["sample_label"].configure(text_color=TEXT_SECONDARY if keep_state else TEXT_DISABLED_DIM)
-    _set_row_edit_state(row, "normal" if keep_state else "disabled")
 
 
 def format_sample_preview(series, max_items=3, max_total_len=34):
@@ -227,17 +221,19 @@ def load_source(source_path):
             status_label.configure(text=previous_status[0], text_color=previous_status[1])
             messagebox.showerror(*error)
         else:
-            run_ui_batches(_show_source(source_path, *data))
+            _show_source(source_path, *data)
 
     threading.Thread(target=read_source, daemon=True).start()
     root.after(20, finish_inspection)
 
 
 def _show_source(source_path, column_details, sample, resolved_delim, is_folder):
-    global selected_source, sampled_df, row_state_job
+    global selected_source, sampled_df
 
-    row_state_job = None
-
+    if source_path != selected_source:
+        _set_entry_state(output_name_entry, "normal")
+        output_name_entry.delete(0, "end")
+        output_name_entry.configure(placeholder_text=get_source_stem(source_path))
     selected_source = source_path
     sampled_df = sample
     display_name = os.path.basename(os.path.normpath(source_path))
@@ -250,8 +246,8 @@ def _show_source(source_path, column_details, sample, resolved_delim, is_folder)
     progress_bar.set(0)
 
     search_var.set("")
-    yield from build_column_rows(column_details)
-    _finish_loading(update_rows=False)
+    build_column_rows(column_details)
+    _finish_loading()
     status = f"Loaded {len(column_details)} columns"
     if resolved_delim is not None:
         delim_display = "\\t" if resolved_delim == "\t" else resolved_delim
@@ -262,15 +258,15 @@ def _show_source(source_path, column_details, sample, resolved_delim, is_folder)
 def _set_source_controls(state):
     _set_button_state(upload_btn, state)
     _set_button_state(folder_btn, state)
-    delimiter_combo.configure(state=state)
-    pyarrow_engine_toggle.configure(state=state)
+    _set_control_state(delimiter_combo, state)
+    _set_control_state(pyarrow_engine_toggle, state)
 
 
-def _finish_loading(*, update_rows=True):
+def _finish_loading():
     global is_loading
     is_loading = False
     _set_source_controls("normal")
-    set_controls_state("normal" if selected_source else "disabled", update_rows=update_rows)
+    set_controls_state("normal" if selected_source else "disabled")
 
 
 def on_delimiter_change(event=None):
@@ -316,48 +312,27 @@ def upload_folder():
         load_source(folder_path)
 
 
-def set_controls_state(state, *, update_rows=True):
-    """Enable or disable both toolbar controls and every per-row widget."""
-    global row_state_job
-    if state == "normal":
-        convert_btn.configure(state="normal", fg_color=ACCENT_BLUE)
-    else:
-        convert_btn.configure(state="disabled", fg_color=ACCENT_BLUE_DISABLED)
+def set_controls_state(state):
+    if convert_btn.cget("state") != state:
+        convert_btn.configure(state=state, fg_color=ACCENT_BLUE if state == "normal" else ACCENT_BLUE_DISABLED)
 
+    _set_entry_state(output_name_entry, state)
     _set_button_state(select_all_btn, state)
     _set_button_state(deselect_all_btn, state)
     _set_button_state(suggest_btn, state)
-    suggestion_scan_menu.configure(state=state)
+    _set_control_state(suggestion_scan_menu, state)
     _set_entry_state(search_entry, state)
     _set_button_state(clear_search_btn, state)
-    coerce_invalid_toggle.configure(state=state)
-
-    row_state_job = job = object()
-    if not update_rows:
-        return
-
-    def update_row_controls():
-        for row in row_widget_refs:
-            if row["keep_chk"].cget("state") == state:
-                continue
-            row["keep_chk"].configure(state=state)
-            _set_entry_state(row["order_entry"], state)
-            if state == "normal":
-                _set_row_keep_visuals(row, row["keep_var"].get())
-            else:
-                _set_row_edit_state(row, "disabled")
-            yield
-
-    run_ui_batches(update_row_controls(), lambda: row_state_job is job)
+    _set_control_state(coerce_invalid_toggle, state)
+    rows_frame.set_state(state)
 
 
 def set_all_keep(keep_state):
     if is_converting or is_loading:
         return
-    for row in row_widget_refs:
-        if row["keep_var"].get() != keep_state:
-            row["keep_var"].set(keep_state)
-            _set_row_keep_visuals(row, keep_state)
+    for row in column_rows:
+        row.keep = keep_state
+    rows_frame.refresh_visible()
 
 
 def suggest_types():
@@ -367,15 +342,17 @@ def suggest_types():
         return
 
     suggestions = {
-        row["col"]: row["suggestion"].narrow_type or row["suggestion"].data_type
-        for row in row_widget_refs
+        row.col: row.suggestion.narrow_type or row.suggestion.data_type
+        for row in column_rows
     }
     numeric = {name: dtype for name, dtype in suggestions.items() if dtype.startswith(("int", "uint", "float"))}
 
     def apply(updates):
-        for row in row_widget_refs:
-            name = row["col"]
-            _set_column_type(row, updates.get(name, suggestions[name]))
+        rows_frame.save_options()
+        for row in column_rows:
+            row.data_type = updates.get(row.col, suggestions[row.col])
+        rows_frame.refresh_visible()
+        rows_frame.update_scrollregion()
 
     if not numeric:
         apply({})
@@ -435,82 +412,44 @@ def clear_search():
 
 
 def _row_matches_query(row, query):
-    if not query:
-        return True
-    new_name = row["rename_entry"].get().strip().lower()
-    sample_text = row["sample_text"].lower()
-    return query in row["col"].lower() or (new_name and query in new_name) or (sample_text and query in sample_text)
+    return any(query in value.lower() for value in (row.col, row.rename.strip(), row.sample_text))
 
 
-def commit_row_order(row):
+def commit_row_order(row, order_text):
     """Insert the edited row at its requested 1-based position in the full schema."""
     if is_converting or is_loading:
         return
-    previous = row["position"]
     try:
-        requested = int(row["order_var"].get().strip())
+        requested = int(order_text.strip())
     except ValueError:
-        requested = previous
-    if not 1 <= requested <= len(row_widget_refs):
-        requested = previous
-
-    if requested != previous:
-        row_widget_refs.insert(requested - 1, row_widget_refs.pop(previous - 1))
-        start, stop = sorted((requested, previous))
-        for position in range(start, stop + 1):
-            moved = row_widget_refs[position - 1]
-            moved["position"] = position
-            moved["order_var"].set(str(position))
-        render_visible_rows(reset_scroll=False)
-    elif row["order_var"].get() != str(previous):
-        row["order_var"].set(str(previous))
-
-
-def _return_order(row):
-    commit_row_order(row)
-    return "break"
-
-
-def _place_column_row(row, grid_row):
-    if row["grid_row"] == grid_row:
         return
-    row["grid_row"] = grid_row
-    if grid_row is None:
-        row["frame"].grid_remove()
-    else:
-        row["frame"].grid(row=grid_row, column=0, sticky="ew")
+    previous = row.position
+    if requested == previous or not 1 <= requested <= len(column_rows):
+        return
+
+    column_rows.insert(requested - 1, column_rows.pop(previous - 1))
+    start, stop = sorted((requested, previous))
+    for position in range(start, stop + 1):
+        column_rows[position - 1].position = position
+    render_visible_rows(reset_scroll=False)
 
 
 def render_visible_rows(reset_scroll=True):
-    """Move or hide only the rows whose positions changed."""
     global filter_job
     if filter_job is not None:
         root.after_cancel(filter_job)
         filter_job = None
-    if not row_widget_refs:
-        search_count_label.configure(text="")
-        return
 
     query = search_var.get().strip().lower()
-    visible_rows = []
-    for row in row_widget_refs:
-        if _row_matches_query(row, query):
-            visible_rows.append(row)
-        else:
-            _place_column_row(row, None)
-
-    total_visible = len(visible_rows)
-    for idx, row in enumerate(visible_rows):
-        _place_column_row(row, idx + 1)
-
-    total_count = len(row_widget_refs)
-    if query:
-        search_count_label.configure(text=f"Showing {total_visible} of {total_count} columns")
+    visible_rows = [row for row in column_rows if _row_matches_query(row, query)] if query else column_rows
+    total = len(column_rows)
+    if query and total:
+        count_text = f"Showing {len(visible_rows)} of {total} columns"
     else:
-        search_count_label.configure(text=f"{total_count} columns")
-    rows_frame.refresh_width()
-    if reset_scroll:
-        rows_frame._parent_canvas.yview_moveto(0)
+        count_text = f"{total} columns" if total else ""
+    if search_count_label.cget("text") != count_text:
+        search_count_label.configure(text=count_text)
+    rows_frame.set_rows(visible_rows, reset_scroll=reset_scroll)
 
 
 def filter_column_rows(*args):
@@ -534,151 +473,204 @@ class DataTypeMenu(ctk.CTkOptionMenu):
         super()._open_dropdown_menu()
 
 
-def _column_row_frame():
-    frame = ctk.CTkFrame(rows_frame, fg_color="transparent")
-    for column, (_, width) in enumerate(COLUMN_LAYOUT):
-        pad = 8 if column < 2 else 12
-        frame.grid_columnconfigure(column, minsize=round(frame._apply_widget_scaling(width + pad)))
-    frame.grid_columnconfigure(len(COLUMN_LAYOUT) + 1, weight=1)
-    return frame
+def _cell_left(column, width):
+    if column == len(COLUMN_LAYOUT):
+        return COLUMN_STARTS[column] + 6
+    if column < 2:
+        return COLUMN_STARTS[column] + (COLUMN_LAYOUT[column][1] + 8 - width) // 2
+    return COLUMN_STARTS[column] + 6
 
 
-def _grid_cell(widget, column, *, header=False):
-    widget.grid(
-        row=0, column=column, padx=4 if column < 2 else 6,
-        pady=(2, 6) if header else 3, sticky="" if column < 2 else "w",
-    )
-
-
-def _preview_entry(frame, width, **kwargs):
-    entry = ctk.CTkEntry(
+def _preview_entry(frame, width, state="normal", **kwargs):
+    enabled = state == "normal"
+    return ctk.CTkEntry(
         frame, width=width, height=24, font=("Consolas", 11),
-        corner_radius=5, border_width=1, fg_color=BG_INPUT, border_color=BORDER_INPUT,
-        text_color=TEXT_PRIMARY, **kwargs,
+        corner_radius=5, border_width=1, fg_color=BG_INPUT if enabled else BG_DISABLED,
+        border_color=BORDER_INPUT if enabled else BORDER_DISABLED,
+        text_color=TEXT_PRIMARY if enabled else TEXT_MUTED, state=state, **kwargs,
     )
-    entry.bind("<FocusIn>", lambda _event: rows_frame.reveal(entry))
-    return entry
 
 
-def _set_column_type(row, data_type):
-    combo = row["type_combo"]
-    if data_type not in BEST_DATA_TYPES or data_type.startswith("---"):
-        combo.set(row["data_type"])
-        return
-    if combo.get() != data_type:
-        combo.set(data_type)
-    row["data_type"] = data_type
+class ColumnRowView:
+    """Bind one reusable set of controls to a column in the viewport."""
 
-    kind = column_options_kind(data_type)
-    previous_kind = row["option_kind"]
-    if kind == previous_kind:
-        return
-    entry = row["option_entry"]
-    if previous_kind is not None:
-        row["options"][previous_kind] = entry.get()
-    row["option_kind"] = kind
-    if kind is None:
-        entry.grid_remove()
-    else:
-        placeholder = OPTION_PLACEHOLDERS[kind]
-        if entry is None:
-            entry = _preview_entry(
-                row["frame"], OPTION_WIDTH, placeholder_text=placeholder, placeholder_text_color=TEXT_SECONDARY,
-            )
-            row["option_entry"] = entry
-        else:
-            _set_entry_state(entry, "normal")
-            entry.delete(0, "end")
-            entry.configure(placeholder_text=placeholder)
-        if row["options"].get(kind):
-            entry.insert(0, row["options"][kind])
-        _grid_cell(entry, len(COLUMN_LAYOUT))
-        _set_entry_state(entry, "normal" if row["keep_var"].get() and not is_converting else "disabled")
-    rows_frame.refresh_width()
-    if kind is not None and not is_loading:
-        rows_frame.reveal(entry)
+    def __init__(self, table, row):
+        self.table = table
+        self.row = row
+        self.frame = tk.Frame(table.canvas, bg=BG_CARD)
+        self.position = row.position
+        self.option_entry = None
+        self.option_kind = None
 
-
-def build_column_rows(column_details):
-    row_widget_refs.clear()
-    for widget in rows_frame.winfo_children():
-        widget.destroy()
-        yield
-
-    rows_frame.grid_columnconfigure(0, weight=1)
-    header = _column_row_frame()
-    header.grid(row=0, column=0, sticky="ew")
-    for column, (label, width) in enumerate(COLUMN_LAYOUT):
-        widget = ctk.CTkLabel(
-            header, text=label, width=width, height=24,
-            font=("Segoe UI", 12, "bold"), text_color=TEXT_PRIMARY,
-            anchor="center" if column < 2 else "w",
+        edit_state = table.state if row.keep else "disabled"
+        self.order_var = tk.StringVar(self.frame, value=str(row.position))
+        self.keep_var = tk.BooleanVar(self.frame, value=row.keep)
+        self.rename_var = tk.StringVar(self.frame, value=row.rename)
+        self.order_entry = _preview_entry(
+            self.frame, COLUMN_LAYOUT[0][1], state=table.state, textvariable=self.order_var, justify="center",
         )
-        _grid_cell(widget, column, header=True)
-
-    for position, (column, sample_text, suggestion) in enumerate(column_details, start=1):
-        frame = _column_row_frame()
-        keep_var = ctk.BooleanVar(value=True)
-        order_var = ctk.StringVar(value=str(position))
-        row = {
-            "frame": frame,
-            "col": column,
-            "keep_var": keep_var,
-            "sample_text": sample_text,
-            "suggestion": suggestion,
-            "data_type": suggestion.data_type,
-            "position": position,
-            "order_var": order_var,
-            "grid_row": None,
-            "option_kind": None,
-            "option_entry": None,
-            "options": {column_options_kind(suggestion.data_type): suggestion.options} if suggestion.options else {},
-        }
-
-        def toggle_keep(row=row):
-            if not is_converting:
-                _set_row_keep_visuals(row, row["keep_var"].get())
-
-        order_entry = _preview_entry(frame, COLUMN_LAYOUT[0][1], textvariable=order_var, justify="center")
-        order_entry.bind("<Return>", lambda _event, row=row: _return_order(row))
-        order_entry.bind("<FocusOut>", lambda _event, row=row: commit_row_order(row))
-        keep_chk = ctk.CTkCheckBox(
-            frame, text="", variable=keep_var, width=24, height=24,
-            checkbox_width=18, checkbox_height=18, corner_radius=4, border_width=2, command=toggle_keep,
+        self.order_entry.bind("<Return>", self._return_order)
+        self.order_entry.bind("<FocusOut>", lambda _event: self.commit_order())
+        self.keep = ctk.CTkCheckBox(
+            self.frame, text="", variable=self.keep_var, width=24, height=24, checkbox_width=18,
+            checkbox_height=18, corner_radius=4, border_width=2, state=table.state, command=self._toggle_keep,
         )
-        short_column = (column[:20] + "\u2026") if len(column) > 21 else column
-        col_label = ctk.CTkLabel(
-            frame, text=short_column, width=COLUMN_LAYOUT[2][1], height=24,
-            font=("Segoe UI", 12), anchor="w", text_color=TEXT_PRIMARY,
-        )
-        sample_label = ctk.CTkLabel(
-            frame, text=sample_text, width=COLUMN_LAYOUT[3][1], height=24,
-            font=("Consolas", 11), anchor="w", text_color=TEXT_SECONDARY,
-        )
-        type_combo = DataTypeMenu(
-            frame, values=[""], width=COLUMN_LAYOUT[4][1], height=24,
+
+        self.col_label = tk.Label(self.frame, bg=BG_CARD, anchor="w", padx=0, pady=0, borderwidth=0)
+        self.sample_label = tk.Label(self.frame, bg=BG_CARD, anchor="w", padx=0, pady=0, borderwidth=0)
+        self.place_labels()
+
+        self.type_combo = DataTypeMenu(
+            self.frame, values=[row.data_type], width=COLUMN_LAYOUT[4][1], height=24,
             font=("Consolas", 11), dropdown_font=("Consolas", 11),
             corner_radius=5, fg_color=BG_INPUT, button_color=BG_BUTTON, button_hover_color=BG_BUTTON_HOVER,
             dropdown_fg_color=MENU_BG, dropdown_hover_color=ACCENT_BLUE, dropdown_text_color=TEXT_PRIMARY,
             text_color=TEXT_PRIMARY, text_color_disabled=TEXT_DISABLED_DIM, dynamic_resizing=False,
-            command=lambda chosen, row=row: _set_column_type(row, chosen),
+            state=edit_state, command=self._select_type,
         )
-        rename_entry = _preview_entry(frame, COLUMN_LAYOUT[5][1])
-
-        row.update(
-            order_entry=order_entry, keep_chk=keep_chk, col_label=col_label, sample_label=sample_label,
-            type_combo=type_combo, rename_entry=rename_entry,
+        self.rename_entry = _preview_entry(
+            self.frame, COLUMN_LAYOUT[5][1], state=edit_state, textvariable=self.rename_var,
         )
-        for grid_col, widget in enumerate((order_entry, keep_chk, col_label, sample_label, type_combo, rename_entry)):
-            _grid_cell(widget, grid_col)
-        _set_column_type(row, suggestion.data_type)
+        self.rename_var.trace_add("write", self._rename_changed)
 
-        row_widget_refs.append(row)
-        _place_column_row(row, position)
-        yield
+        for col, widget in ((0, self.order_entry), (1, self.keep), (4, self.type_combo), (5, self.rename_entry)):
+            width = 24 if col == 1 else COLUMN_LAYOUT[col][1]
+            widget.place(x=_cell_left(col, width), rely=0.5, anchor="w")
+        self._reveal_on_focus(self.order_entry, 0, COLUMN_LAYOUT[0][1])
+        self._reveal_on_focus(self.rename_entry, 5, COLUMN_LAYOUT[5][1])
 
-    render_visible_rows(reset_scroll=True)
+        self.attach(row)
+        self.window = table.canvas.create_window(0, 0, window=self.frame, anchor="nw", state="hidden")
 
+    def place_labels(self):
+        for col, label, family, size in (
+            (2, self.col_label, "Segoe UI", 12), (3, self.sample_label, "Consolas", 11),
+        ):
+            width = COLUMN_LAYOUT[col][1]
+            label.configure(font=(family, -self.table.px(size)))
+            label.place(x=self.table.px(_cell_left(col, width)), rely=0.5, anchor="w", width=self.table.px(width))
+
+    def _reveal_on_focus(self, entry, column, width):
+        entry.bind("<FocusIn>", lambda _event: self.table.reveal(column, width))
+
+    def attach(self, row):
+        self.row = row
+        column = row.col if len(row.col) <= 21 else row.col[:20] + "\u2026"
+        self.col_label.configure(text=column)
+        self.sample_label.configure(text=row.sample_text)
+        if self.rename_var.get() != row.rename:
+            self.rename_var.set(row.rename)
+        self._reset_order()
+        self.refresh()
+
+    def detach(self):
+        self.save_options()
+        self.row = None
+        self.option_kind = None
+        if self.option_entry is not None:
+            self.option_entry.place_forget()
+        if str(root.focus_get()).startswith(f"{self.frame}."):
+            self.table.canvas.focus_set()
+        self.table.canvas.itemconfigure(self.window, state="hidden")
+
+    def _rename_changed(self, *_args):
+        if self.row is not None:
+            self.row.rename = self.rename_var.get()
+
+    def _toggle_keep(self):
+        if self.row is not None:
+            self.row.keep = self.keep_var.get()
+            self.refresh()
+
+    def _reset_order(self):
+        self.position = self.row.position
+        position = str(self.position)
+        if self.order_var.get() != position:
+            self.order_var.set(position)
+
+    def commit_order(self):
+        if self.row is not None and not is_converting and not is_loading:
+            if self.order_var.get() != str(self.position):
+                commit_row_order(self.row, self.order_var.get())
+            self._reset_order()
+
+    def _return_order(self, _event):
+        self.commit_order()
+        return "break"
+
+    def _select_type(self, data_type):
+        if self.row is None:
+            return
+        if data_type not in BEST_DATA_TYPES or data_type.startswith("---"):
+            self.type_combo.set(self.row.data_type)
+            return
+        previous_kind = self.option_kind
+        self.row.data_type = data_type
+        self.refresh()
+        if self.option_kind != previous_kind:
+            self.table.update_scrollregion()
+            if self.option_kind is not None:
+                self.table.reveal(len(COLUMN_LAYOUT), OPTION_WIDTH)
+
+    def save_options(self):
+        if self.row is not None and self.option_kind is not None:
+            self.row.options[self.option_kind] = self.option_entry.get()
+
+    def refresh(self):
+        row = self.row
+        state = self.table.state
+        edit_state = state if row.keep else "disabled"
+        if row.position != self.position:
+            self._reset_order()
+        if self.keep_var.get() != row.keep:
+            self.keep_var.set(row.keep)
+        _set_control_state(self.keep, state)
+        _set_entry_state(self.order_entry, state)
+        _set_entry_state(self.rename_entry, edit_state)
+        for label, color in (
+            (self.col_label, TEXT_PRIMARY if row.keep else TEXT_MUTED),
+            (self.sample_label, TEXT_SECONDARY if row.keep else TEXT_DISABLED_DIM),
+        ):
+            if label.cget("fg") != color:
+                label.configure(fg=color)
+        if self.type_combo.get() != row.data_type:
+            self.type_combo.set(row.data_type)
+        _set_control_state(self.type_combo, edit_state)
+
+        kind = column_options_kind(row.data_type)
+        if kind != self.option_kind:
+            self.save_options()
+            self.option_kind = kind
+            if kind is None:
+                self.option_entry.place_forget()
+            else:
+                placeholder = OPTION_PLACEHOLDERS[kind]
+                if self.option_entry is None:
+                    self.option_entry = _preview_entry(
+                        self.frame, OPTION_WIDTH, placeholder_text=placeholder, placeholder_text_color=TEXT_SECONDARY,
+                    )
+                    self._reveal_on_focus(self.option_entry, len(COLUMN_LAYOUT), OPTION_WIDTH)
+                else:
+                    _set_entry_state(self.option_entry, "normal")
+                    self.option_entry.delete(0, "end")
+                    if self.option_entry.cget("placeholder_text") != placeholder:
+                        self.option_entry.configure(placeholder_text=placeholder)
+                if value := row.options.get(kind):
+                    self.option_entry.insert(0, value)
+                self.option_entry.place(x=_cell_left(len(COLUMN_LAYOUT), OPTION_WIDTH), rely=0.5, anchor="w")
+        if kind is not None:
+            _set_entry_state(self.option_entry, edit_state)
+
+
+def build_column_rows(column_details):
+    column_rows[:] = [
+        ColumnSettings(
+            col, sample, suggestion, position, suggestion.data_type,
+            options={column_options_kind(suggestion.data_type): suggestion.options} if suggestion.options else {},
+        )
+        for position, (col, sample, suggestion) in enumerate(column_details, start=1)
+    ]
+    render_visible_rows()
 
 def update_progress_ui(files_done, rows_done, pct):
     progress_bar.set(max(0.0, min(1.0, pct / 100.0)))
@@ -698,12 +690,13 @@ def start_conversion():
     conversions = {}
     seen_final_names = set()
 
-    for row in row_widget_refs:
-        if not row["keep_var"].get():
+    rows_frame.save_options()
+    for row in column_rows:
+        if not row.keep:
             continue
 
-        col = row["col"]
-        raw_type = row["type_combo"].get().strip()
+        col = row.col
+        raw_type = row.data_type.strip()
         if not raw_type or raw_type.startswith("---"):
             messagebox.showwarning(
                 "Missing Data Type",
@@ -711,7 +704,7 @@ def start_conversion():
             )
             return
 
-        new_name = row["rename_entry"].get().strip()
+        new_name = row.rename.strip()
         final_name = new_name if new_name else col
         if final_name in seen_final_names:
             messagebox.showwarning(
@@ -724,9 +717,8 @@ def start_conversion():
         included_cols.append(col)
         if new_name and new_name != col:
             rename_map[col] = new_name
-        option_entry = row["option_entry"] if row["option_kind"] is not None else None
         try:
-            conversions[col] = parse_column_conversion(raw_type, option_entry.get() if option_entry else "")
+            conversions[col] = parse_column_conversion(raw_type, row.options.get(column_options_kind(raw_type), ""))
         except (ValueError, TypeError) as exc:
             messagebox.showwarning("Invalid Column Settings", f"{final_name}: {exc}")
             return
@@ -735,7 +727,11 @@ def start_conversion():
         messagebox.showwarning("No Columns Selected", "Check at least one column to include in the Parquet file.")
         return
 
-    parquet_path = get_output_parquet_path(selected_source)
+    try:
+        parquet_path = get_output_parquet_path(selected_source, output_name_entry.get())
+    except ValueError as exc:
+        messagebox.showwarning("Invalid Output Name", str(exc))
+        return
     if os.path.exists(parquet_path):
         overwrite = messagebox.askyesno(
             "Overwrite Existing File?",
@@ -1138,76 +1134,220 @@ table_container = ctk.CTkFrame(
 )
 table_container.pack(fill="both", expand=True, padx=20, pady=4)
 
-class ColumnTable(ctk.CTkScrollableFrame):
-    """Keep the optional rightmost fields reachable at narrow window sizes."""
+class ColumnTable(ctk.CTkFrame):
+    """Keep the full scroll range while creating controls only near the viewport."""
 
     def __init__(self, master):
-        super().__init__(
-            master, fg_color=BG_CARD, corner_radius=6, scrollbar_fg_color=BG_CARD,
-            scrollbar_button_color="#4a4e54", scrollbar_button_hover_color="#5e646c",
+        super().__init__(master, fg_color=BG_CARD, corner_radius=6)
+        self.state = "disabled"
+        self.rows = []
+        self.views = {}
+        self.spare_views = []
+        self._navigation_order = ()
+        self._draw_job = None
+        self._refreshing = False
+        self._scale = self._apply_widget_scaling(1)
+        self._region = None
+        self._header_size = None
+        self._content_width = COLUMN_STARTS[-1]
+
+        self.canvas = tk.Canvas(self, bg=BG_CARD, highlightthickness=0, bd=0, xscrollincrement=1, yscrollincrement=1)
+        self.canvas.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=6)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.vertical = ctk.CTkScrollbar(
+            self, orientation="vertical", command=self.canvas.yview, fg_color=BG_CARD,
+            button_color="#4a4e54", button_hover_color="#5e646c",
         )
-        self._resize_job = None
-        self._horizontal_visible = False
-        self._horizontal = ctk.CTkScrollbar(
-            self._parent_frame, orientation="horizontal", command=self._parent_canvas.xview,
-            fg_color=BG_CARD, button_color="#4a4e54", button_hover_color="#5e646c",
+        self.vertical.grid(row=0, column=1, sticky="ns", pady=6)
+        self.horizontal = ctk.CTkScrollbar(
+            self, orientation="horizontal", command=self.canvas.xview, fg_color=BG_CARD,
+            button_color="#4a4e54", button_hover_color="#5e646c",
         )
-        self._parent_canvas.configure(xscrollcommand=self._update_horizontal_scrollbar)
+        self.horizontal.grid(row=1, column=0, sticky="ew", padx=6)
+        self.horizontal.grid_remove()
+        self.canvas.configure(xscrollcommand=self._on_xscroll, yscrollcommand=self._on_yscroll)
+        self.canvas.bind("<Configure>", self._on_resize)
 
-    def _update_horizontal_scrollbar(self, first, last):
-        visible = float(first) > 0 or float(last) < 1
-        if visible:
-            self._horizontal.set(first, last)
-        if visible != self._horizontal_visible:
-            self._horizontal_visible = visible
-            if visible:
-                self._horizontal.grid(row=2, column=0, sticky="ew", padx=6)
-            else:
-                self._horizontal.grid_remove()
+        header = tk.Frame(self.canvas, bg=BG_CARD)
+        self.header_window = self.canvas.create_window(0, 0, window=header, anchor="nw", state="hidden")
+        for col, (text, width) in enumerate(COLUMN_LAYOUT):
+            label = ctk.CTkLabel(
+                header, text=text, width=width, height=24, font=("Segoe UI", 12, "bold"),
+                text_color=TEXT_PRIMARY, anchor="center" if col < 2 else "w",
+            )
+            label.place(x=_cell_left(col, width), rely=0.5, anchor="w")
 
-    def _fit_frame_dimensions_to_canvas(self, event=None):
-        canvas = self._parent_canvas
-        width = max(canvas.winfo_width(), self.winfo_reqwidth())
-        if canvas.itemcget(self._create_window_id, "width") != str(width):
-            canvas.itemconfigure(self._create_window_id, width=width)
+    def px(self, value):
+        return round(self._apply_widget_scaling(value))
 
-    def refresh_width(self):
-        if self._resize_job is None:
-            self._resize_job = self.after_idle(self._refresh_width)
+    def set_rows(self, rows, *, reset_scroll):
+        self.rows = list(rows)
+        self.update_scrollregion()
+        if reset_scroll:
+            self.canvas.yview_moveto(0)
 
-    def _refresh_width(self):
-        self._resize_job = None
-        self._fit_frame_dimensions_to_canvas()
+    def set_state(self, state):
+        if self.state != state:
+            self.state = state
+            self.refresh_visible()
 
-    def reveal(self, widget):
-        def scroll_to_widget():
-            if not widget.winfo_exists() or not widget.winfo_ismapped():
+    def save_options(self):
+        for view in self.views.values():
+            view.save_options()
+
+    def refresh_visible(self):
+        self._refreshing = True
+        try:
+            for view in self.views.values():
+                view.refresh()
+        finally:
+            self._refreshing = False
+            self.schedule_draw()
+
+    def _on_xscroll(self, first, last):
+        needs_scrollbar = float(first) > 0 or float(last) < 1
+        if needs_scrollbar:
+            self.horizontal.set(first, last)
+            if not self.horizontal.winfo_manager():
+                self.horizontal.grid()
+        elif self.horizontal.winfo_manager():
+            self.horizontal.grid_remove()
+
+    def _on_yscroll(self, first, last):
+        self.vertical.set(first, last)
+        self.schedule_draw()
+
+    def _on_resize(self, _event):
+        scale = self._apply_widget_scaling(1)
+        if scale != self._scale:
+            self._scale = scale
+            for view in (*self.views.values(), *self.spare_views):
+                view.place_labels()
+        self._layout()
+
+    def update_scrollregion(self):
+        self._content_width = COLUMN_STARTS[-1]
+        if any(column_options_kind(row.data_type) is not None for row in self.rows):
+            self._content_width += OPTION_WIDTH + 12
+        self._layout()
+
+    def _layout(self):
+        header_height = self.px(HEADER_HEIGHT) if column_rows else 0
+        width = max(self.px(self._content_width), self.canvas.winfo_width())
+        height = max(header_height + len(self.rows) * self.px(ROW_HEIGHT), self.canvas.winfo_height())
+        region = (0, 0, width, height)
+        if region != self._region:
+            self._region = region
+            self.canvas.configure(scrollregion=region)
+        if (width, header_height) != self._header_size:
+            self._header_size = (width, header_height)
+            self.canvas.itemconfigure(
+                self.header_window, width=width, height=header_height, state="normal" if header_height else "hidden",
+            )
+        self.schedule_draw()
+
+    def reveal(self, column, width):
+        canvas = self.canvas
+        left = self.px(_cell_left(column, width))
+        right = left + self.px(width)
+        current = canvas.canvasx(0)
+        margin = self.px(6)
+        if left < current:
+            offset = left - margin
+        elif right > current + canvas.winfo_width():
+            offset = right + margin - canvas.winfo_width()
+        else:
+            return
+        canvas.xview_moveto(offset / self._region[2])
+
+    def schedule_draw(self):
+        if self._draw_job is None and not self._refreshing:
+            self._draw_job = self.canvas.after_idle(self._draw_visible)
+
+    def _visible_rows(self):
+        height = max(1, self.px(ROW_HEIGHT))
+        top = self.canvas.canvasy(0) - self.px(HEADER_HEIGHT)
+        first = max(0, int(top // height) - 1)
+        last = min(len(self.rows), int((top + self.canvas.winfo_height()) // height) + 2)
+        return {self.rows[index]: index for index in range(first, last)}
+
+    def _draw_visible(self):
+        try:
+            if self._refreshing or self._region is None:
                 return
-            canvas = self._parent_canvas
-            left = widget.winfo_rootx() - canvas.winfo_rootx()
-            right = left + widget.winfo_width()
-            if left < 0 or right > canvas.winfo_width():
-                margin = 6
-                offset = left - margin if left < 0 else right - canvas.winfo_width() + margin
-                canvas.xview_moveto((canvas.canvasx(0) + offset) / self.winfo_width())
+            visible = self._visible_rows()
+            # Commit an order edit before recycling an entry that is leaving the viewport.
+            for row in self.views.keys() - visible.keys():
+                self.views[row].commit_order()
+            visible = self._visible_rows()
 
-        self.after_idle(scroll_to_widget)
+            for row in self.views.keys() - visible.keys():
+                view = self.views.pop(row)
+                view.detach()
+                self.spare_views.append(view)
+
+            for row in visible:
+                if row not in self.views:
+                    if self.spare_views:
+                        view = self.spare_views.pop()
+                        view.attach(row)
+                    elif self.state == "normal":
+                        view = ColumnRowView(self, row)
+                    else:
+                        continue
+                    self.views[row] = view
+                else:
+                    view = self.views[row]
+                    if view.position != row.position:
+                        view._reset_order()
+
+            # Map the batch after construction so CustomTkinter's idle redraws
+            # do not repeatedly lay out partially constructed rows.
+            width = self._region[2]
+            height = self.px(ROW_HEIGHT)
+            navigation = []
+            for row, index in visible.items():
+                view = self.views.get(row)
+                if view is None:
+                    continue
+                y = self.px(HEADER_HEIGHT) + index * height
+                if self.canvas.coords(view.window) != [0.0, float(y)]:
+                    self.canvas.coords(view.window, 0, y)
+                if (self.canvas.itemcget(view.window, "state") != "normal"
+                    or self.canvas.itemcget(view.window, "width") != str(width)
+                    or self.canvas.itemcget(view.window, "height") != str(height)):
+                    self.canvas.itemconfigure(view.window, width=width, height=height, state="normal")
+                navigation.append(view.frame)
+            if tuple(navigation) != self._navigation_order:
+                for frame in navigation:
+                    frame.lift()
+                self._navigation_order = tuple(navigation)
+        finally:
+            self._draw_job = None
 
 
 rows_frame = ColumnTable(table_container)
 rows_frame.pack(fill="both", expand=True, padx=4, pady=4)
 
 
-def _on_rules_linux_wheel(event):
-    if rows_frame.check_if_master_is_canvas(event.widget):
-        if rows_frame._parent_canvas.yview() != (0.0, 1.0):
-            step = -20 if event.num == 4 else 20
-            rows_frame._parent_canvas.yview("scroll", step, "units")
-        return "break"
+def _on_column_table_wheel(event):
+    canvas = rows_frame.canvas
+    if event.widget is not canvas and not str(event.widget).startswith(f"{canvas}."):
+        return
+    if event.num in (4, 5):
+        step = -20 if event.num == 4 else 20
+    elif root.tk.call("tk", "windowingsystem") == "win32":
+        step = -int(event.delta / 6)
+    else:
+        step = -event.delta
+    scroll = canvas.xview_scroll if event.state & 1 else canvas.yview_scroll
+    scroll(step, "units")
+    return "break"
 
 
-root.bind_all("<Button-4>", _on_rules_linux_wheel, add="+")
-root.bind_all("<Button-5>", _on_rules_linux_wheel, add="+")
+for _wheel_event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+    root.bind_all(_wheel_event, _on_column_table_wheel, add="+")
 
 # Bottom action bar + progress bar
 bottom_frame = ctk.CTkFrame(root, fg_color="transparent")
@@ -1232,6 +1372,22 @@ convert_btn = ctk.CTkButton(
 )
 convert_btn.pack(side="left")
 
+output_name_entry = ctk.CTkEntry(
+    action_row,
+    placeholder_text="Output file name",
+    placeholder_text_color=TEXT_SECONDARY,
+    font=("Segoe UI", 12),
+    width=230,
+    height=32,
+    corner_radius=6,
+    border_width=1,
+    fg_color=BG_DISABLED,
+    border_color=BORDER_DISABLED,
+    text_color=TEXT_MUTED,
+    state="disabled",
+)
+output_name_entry.pack(side="left", padx=(8, 0))
+
 cancel_btn = ctk.CTkButton(
     action_row,
     text="Cancel",
@@ -1248,7 +1404,7 @@ cancel_btn = ctk.CTkButton(
     state="disabled",
     command=request_cancel,
 )
-cancel_btn.pack(side="left", padx=(8, 0))
+cancel_btn.pack(side="right", padx=(8, 0))
 
 status_label = ctk.CTkLabel(
     action_row,
@@ -1270,3 +1426,15 @@ progress_bar = ctk.CTkProgressBar(
 )
 progress_bar.set(0)
 progress_bar.pack(fill="x", pady=(10, 0))
+
+
+def _maximize_on_first_map(event):
+    if event.widget is root:
+        root.unbind("<Map>", startup_map_binding)
+        if root.tk.call("tk", "windowingsystem") == "x11":
+            root.attributes("-zoomed", True)
+        else:
+            root.state("zoomed")
+
+
+startup_map_binding = root.bind("<Map>", _maximize_on_first_map, add="+")

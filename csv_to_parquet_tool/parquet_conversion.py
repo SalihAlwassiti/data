@@ -2,6 +2,7 @@ from collections import Counter
 from contextlib import closing, suppress
 import gc
 import os
+from pathlib import PureWindowsPath
 import tempfile
 import time
 
@@ -46,17 +47,38 @@ def format_duration(seconds):
     return f"{int(mins)}m {secs:.1f}s"
 
 
-def get_output_parquet_path(source_path):
+def get_source_stem(source_path):
+    name = os.path.basename(os.path.normpath(source_path))
+    if os.path.isdir(source_path):
+        return name
+    if name.lower().endswith(".tar.gz"):
+        return name[:-len(".tar.gz")]
+    return os.path.splitext(name)[0]
+
+
+def get_output_parquet_path(source_path, output_name=""):
     source_path = os.fspath(source_path)
     if os.path.isdir(source_path):
-        return os.path.normpath(source_path) + ".parquet"
+        source_path = os.path.normpath(source_path)
 
-    lower = source_path.lower()
-    if lower.endswith(".parquet"):
-        return os.path.splitext(source_path)[0] + "_converted.parquet"
-    if lower.endswith(".tar.gz"):
-        return source_path[:-len(".tar.gz")] + ".parquet"
-    return os.path.splitext(source_path)[0] + ".parquet"
+    name = output_name.strip()
+    if name:
+        if name.lower().endswith(".parquet"):
+            name = name[:-len(".parquet")].rstrip()
+        invalid = '<>:"/\\|?*'
+        if not name or name.endswith(".") or any(char in invalid or ord(char) < 32 for char in name):
+            raise ValueError("Enter a valid output file name without a folder path.")
+        if os.name == "nt" and PureWindowsPath(f"{name}.parquet").is_reserved():
+            raise ValueError("Choose an output file name that Windows does not reserve.")
+    else:
+        name = get_source_stem(source_path)
+        if source_path.lower().endswith(".parquet") and not os.path.isdir(source_path):
+            name += "_converted"
+
+    destination = os.path.join(os.path.dirname(source_path), f"{name}.parquet")
+    if os.path.normcase(os.path.realpath(destination)) == os.path.normcase(os.path.realpath(source_path)):
+        raise ValueError("Choose an output file name different from the source file.")
+    return destination
 
 
 def convert_to_parquet_streaming(
