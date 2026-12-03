@@ -167,6 +167,18 @@ class CleaningPipelineTest(unittest.TestCase):
         self.assertEqual(sample["a"].to_pylist(), [None, 25, 25, 25])
         self.assertEqual(sample["b"].to_pylist(), [9, 9, None, None])
 
+    def test_average_and_median_fill_use_numeric_values_in_text_columns(self):
+        source = """(VALUES (1, '1', '1'), (2, '2', '2'), (3, '9', '9'),
+                     (4, 'bad', 'NaN'), (5, NULL, ''), (6, NULL, NULL)) AS src(id, a, b)"""
+        columns = [
+            column("id", "INTEGER"),
+            column("a", "VARCHAR", fill="Average"),
+            column("b", "VARCHAR", fill="Median", empty=True),
+        ]
+        sample, _, _, _, _ = worker_result(workers.preview_worker, plan(source, columns), False)
+        self.assertEqual(sample["a"].to_pylist(), ["1", "2", "9", "bad", "4.0", "4.0"])
+        self.assertEqual(sample["b"].to_pylist(), ["1", "2", "9", "NaN", "2.0", "2.0"])
+
     def test_dedup_preserves_null_keys_and_whole_rows_use_all_columns(self):
         source = """(VALUES
             (1, DATE '2024-03-03'), (1, DATE '2024-02-02'),

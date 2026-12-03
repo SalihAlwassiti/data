@@ -77,6 +77,13 @@ def output_type(row):
     return CAST_TYPES[row_value(row, "cast_var", KEEP_ORIGINAL)] or row["duck_type"]
 
 
+def fill_choices(row):
+    category = classify_data_type(output_type(row))
+    if category == "text" or is_numeric_category(category):
+        return list(FILL_OPTIONS)
+    return [choice for choice in FILL_OPTIONS if choice not in ("Average", "Median")]
+
+
 def rule_applies(row, key):
     category = row["category"]
     if key == "ws_var":
@@ -431,10 +438,15 @@ def build_cleaning_plan(
             fallback = f"{fn}({col} IGNORE NULLS) OVER (ORDER BY {row_id} ROWS BETWEEN {frame})"
             fills.append(f"{col} using {choice.lower()} fill")
         else:
-            if choice in ("Average", "Median") and not is_numeric_category(classify_data_type(types[col])):
-                raise ValueError(f"Column '{row['col']}': {choice} fill requires a numeric type.")
             fn = {"Average": "avg", "Median": "median", "Min": "min", "Max": "max"}[choice]
-            fallback = f"{fn}({col}) OVER ()"
+            category = classify_data_type(types[col])
+            if choice in ("Average", "Median") and category == "text":
+                number = f"TRY_CAST({col} AS DOUBLE)"
+                fallback = f"CAST({fn}({number}) FILTER (WHERE isfinite({number})) OVER () AS VARCHAR)"
+            elif choice in ("Average", "Median") and not is_numeric_category(category):
+                raise ValueError(f"Column '{row['col']}': {choice} fill requires numeric values.")
+            else:
+                fallback = f"{fn}({col}) OVER ()"
             fills.append(f"{col} using {choice.lower()}")
         changes[col] = f"coalesce({col}, {fallback})"
     add_projection(plan, "filled", changes, [f"Fill NULLs in {', '.join(fills)}"], may_reorder=uses_window)

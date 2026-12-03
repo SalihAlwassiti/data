@@ -15,14 +15,14 @@ if __package__:
     from . import cleaning_rules, cleaning_workers, preview_table
     from .cleaning_workers import PREVIEW_ROW_LIMIT
     from .display_formatting import format_duration, format_preview_cell
-    from .duckdb_queries import build_source_relation_sql, classify_data_type, is_numeric_category
+    from .duckdb_queries import build_source_relation_sql, is_numeric_category
 else:
     import cleaning_rules
     import cleaning_workers
     import preview_table
     from cleaning_workers import PREVIEW_ROW_LIMIT
     from display_formatting import format_duration, format_preview_cell
-    from duckdb_queries import build_source_relation_sql, classify_data_type, is_numeric_category
+    from duckdb_queries import build_source_relation_sql, is_numeric_category
 
 
 try:
@@ -593,11 +593,6 @@ class ColumnValue:
         self.value = value
 
 
-def fill_choices(row):
-    numeric = is_numeric_category(classify_data_type(cleaning_rules.output_type(row)))
-    return [option for option in cleaning_rules.FILL_OPTIONS if numeric or option not in ("Average", "Median")]
-
-
 class ColumnRuleView:
     """A reusable set of controls for one visible column."""
 
@@ -641,7 +636,7 @@ class ColumnRuleView:
             partial(self._option_changed, "cast_var"), height=RULE_INPUT_HEIGHT, state=state,
         )
         self.fill_menu = _create_option_menu(
-            self.fill_frame, self.variables["fill_var"], fill_choices(row), RULE_INPUT_WIDTH,
+            self.fill_frame, self.variables["fill_var"], cleaning_rules.fill_choices(row), RULE_INPUT_WIDTH,
             partial(self._option_changed, "fill_var"), height=RULE_INPUT_HEIGHT, state=state,
         )
         self.cast_menu.pack(anchor="w")
@@ -722,7 +717,7 @@ class ColumnRuleView:
         if row is None:
             return
         row[key].set(choice)
-        if row["fill_var"].get() not in fill_choices(row):
+        if row["fill_var"].get() not in cleaning_rules.fill_choices(row):
             row["fill_var"].set("None")
         self.table.refresh_row(row)
         self.table.relayout()
@@ -783,7 +778,7 @@ class ColumnRuleView:
         _set_entry_state(self.replace, find_state)
         _set_entry_state(self.filter, state)
         _configure_changed(self.cast_menu, state=state)
-        _configure_changed(self.fill_menu, state=state, values=fill_choices(row))
+        _configure_changed(self.fill_menu, state=state, values=cleaning_rules.fill_choices(row))
         self._refresh_rule_button()
 
         if row["cast_var"].get() in cleaning_rules.FORMATTED_CASTS:
