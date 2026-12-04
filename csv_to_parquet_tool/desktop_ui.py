@@ -9,12 +9,18 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 if __package__:
-    from .column_types import BEST_DATA_TYPES, ColumnSuggestion, column_options_kind, infer_column_type, parse_column_conversion
+    from .column_types import (
+        BEST_DATA_TYPES, ColumnSuggestion, column_options_kind, infer_column_type, parse_column_conversion,
+        suggest_csv_column_type,
+    )
     from .data_sources import ARCHIVE_EXTENSIONS, DATA_EXTENSIONS
     from .parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path, get_source_stem
     from .tabular_reader import inspect_source, suggest_float_types
 else:
-    from column_types import BEST_DATA_TYPES, ColumnSuggestion, column_options_kind, infer_column_type, parse_column_conversion
+    from column_types import (
+        BEST_DATA_TYPES, ColumnSuggestion, column_options_kind, infer_column_type, parse_column_conversion,
+        suggest_csv_column_type,
+    )
     from data_sources import ARCHIVE_EXTENSIONS, DATA_EXTENSIONS
     from parquet_conversion import convert_to_parquet_streaming, get_output_parquet_path, get_source_stem
     from tabular_reader import inspect_source, suggest_float_types
@@ -203,9 +209,10 @@ def load_source(source_path):
                 result.put((None, ("No Data Found", "No supported data files with columns were found in the selected source.")))
                 return
             details = []
+            suggest_type = suggest_csv_column_type if resolved_delim is not None else infer_column_type
             for col in cols:
                 series = sample[col] if sample is not None else None
-                details.append((col, format_sample_preview(series), infer_column_type(series)))
+                details.append((col, format_sample_preview(series), suggest_type(series)))
             result.put(((details, sample, resolved_delim, os.path.isdir(source_path)), None))
         except Exception as exc:
             result.put((None, ("Read Error", f"Could not read source:\n{exc}")))
@@ -246,7 +253,7 @@ def _show_source(source_path, column_details, sample, resolved_delim, is_folder)
     progress_bar.set(0)
 
     search_var.set("")
-    build_column_rows(column_details)
+    build_column_rows(column_details, csv_source=resolved_delim is not None)
     _finish_loading()
     status = f"Loaded {len(column_details)} columns"
     if resolved_delim is not None:
@@ -323,7 +330,6 @@ def set_controls_state(state):
     _set_control_state(suggestion_scan_menu, state)
     _set_entry_state(search_entry, state)
     _set_button_state(clear_search_btn, state)
-    _set_control_state(coerce_invalid_toggle, state)
     rows_frame.set_state(state)
 
 
@@ -662,10 +668,10 @@ class ColumnRowView:
             _set_entry_state(self.option_entry, edit_state)
 
 
-def build_column_rows(column_details):
+def build_column_rows(column_details, *, csv_source=False):
     column_rows[:] = [
         ColumnSettings(
-            col, sample, suggestion, position, suggestion.data_type,
+            col, sample, suggestion, position, "string[pyarrow]" if csv_source else suggestion.data_type,
             options={column_options_kind(suggestion.data_type): suggestion.options} if suggestion.options else {},
         )
         for position, (col, sample, suggestion) in enumerate(column_details, start=1)
@@ -742,7 +748,7 @@ def start_conversion():
 
     use_pyarrow_engine = use_pyarrow_engine_var.get()
     delimiter_choice = delimiter_var.get()
-    engine_text = "PyArrow engine" if use_pyarrow_engine else "pandas C engine"
+    engine_text = "PyArrow batches" if use_pyarrow_engine else "pandas batches"
 
     is_converting = True
     cancel_event.clear()
@@ -769,7 +775,11 @@ def start_conversion():
             partial(root.after, 0, update_progress_ui),
             partial(root.after, 0, finish_ui),
         ),
-        kwargs={"coerce_invalid": coerce_invalid_var.get(), "sample": sampled_df},
+        kwargs={
+            "sample": sampled_df,
+            "expected_columns": [row.col for row in column_rows],
+            "confirm_changes": confirm_output_changes,
+        },
         daemon=True,
     ).start()
 
@@ -811,7 +821,7 @@ def _wait_and_destroy():
         root.destroy()
 
 
-def finish_ui(message, is_error=False, null_counts=None):
+def finish_ui(message, is_error=False):
     global is_converting
     is_converting = False
     if not root.winfo_exists():
@@ -827,30 +837,34 @@ def finish_ui(message, is_error=False, null_counts=None):
     status_label.configure(text=message, text_color=STATUS_ERR if is_error else STATUS_OK)
     if is_error and message != "Conversion cancelled.":
         messagebox.showerror("Conversion Failed", message)
-    elif not is_error and null_counts is not None:
-        show_null_summary(null_counts)
 
 
-def show_null_summary(null_counts):
-    affected = [f"{name}: {count:,}" for name, count in null_counts.items() if count]
-    if not affected:
-        messagebox.showinfo("Invalid Values Converted to Null", "No new null values were added.")
-        return
+def confirm_output_changes(changes):
+    reply = SimpleQueue()
 
-    summary = f"New null values added: {sum(null_counts.values()):,}\n\n" + "\n".join(affected)
-    if len(affected) < 16:
-        messagebox.showinfo("Invalid Values Converted to Null", summary)
-        return
+    def ask():
+        if cancel_event.is_set():
+            reply.put(False)
+            return
+        status_label.configure(text="Review value changes before saving.", text_color=STATUS_INFO)
+        affected = [f"{name} ({count:,} values)" for name, count in list(changes.items())[:10]]
+        if len(changes) > len(affected):
+            affected.append(f"and {len(changes) - len(affected):,} more columns")
+        message = (
+            "The selected types may change formatting or precision in these columns. "
+            "For example, integer columns cannot store leading zeros.\n\n"
+            + "\n".join(affected)
+            + "\n\nTo preserve CSV text, cancel and choose string[pyarrow] for those columns. Save anyway?"
+        )
+        reply.put(messagebox.askyesno("Confirm Value Changes", message))
 
-    window = ctk.CTkToplevel(root)
-    window.title("Invalid Values Converted to Null")
-    window.geometry("470x400")
-    window.transient(root)
-    report = ctk.CTkTextbox(window, wrap="word")
-    report.pack(fill="both", expand=True, padx=12, pady=12)
-    report.insert("1.0", summary)
-    report.configure(state="disabled")
-    ctk.CTkButton(window, text="Close", command=window.destroy).pack(pady=(0, 12))
+    root.after(0, ask)
+    while not cancel_event.is_set():
+        try:
+            return reply.get(timeout=0.1)
+        except Empty:
+            pass
+    return False
 
 
 # --- CustomTkinter Dark Mode Setup & Desktop Window ---
@@ -919,7 +933,7 @@ folder_btn.pack(side="left", padx=(6, 0))
 use_pyarrow_engine_var = ctk.BooleanVar(value=False)
 pyarrow_engine_toggle = ctk.CTkCheckBox(
     top_frame,
-    text="Use PyArrow engine",
+    text="Use PyArrow batches",
     variable=use_pyarrow_engine_var,
     font=("Segoe UI", 12, "bold"),
     height=24,
@@ -1115,14 +1129,6 @@ search_count_label = ctk.CTkLabel(
     text_color=TEXT_SECONDARY,
 )
 search_count_label.pack(side="left", padx=10)
-
-coerce_invalid_var = ctk.BooleanVar(value=False)
-coerce_invalid_toggle = ctk.CTkCheckBox(
-    search_frame, text="Convert invalid values to null", variable=coerce_invalid_var,
-    font=("Segoe UI", 11), height=24, checkbox_width=18, checkbox_height=18, corner_radius=4,
-    border_width=2, text_color=TEXT_PRIMARY, text_color_disabled=TEXT_MUTED, state="disabled",
-)
-coerce_invalid_toggle.pack(side="right")
 
 # Scrollable column table
 table_container = ctk.CTkFrame(

@@ -1,9 +1,6 @@
 import csv
 import io
 
-import pandas as pd
-
-
 SAMPLE_ROW_LIMIT = 10_000
 READ_SIZE = 64 * 1024
 
@@ -25,7 +22,16 @@ def detect_delimiter(sample_text):
     try:
         return csv.Sniffer().sniff("\n".join(sample_lines), delimiters=",;\t|").delimiter
     except csv.Error:
-        return ","
+        # Ragged data rows must not cause Auto to reinterpret a delimited
+        # header as one text field.
+        def header_width(delimiter):
+            reader = csv.reader(io.StringIO(sample_text, newline=""), delimiter=delimiter, strict=True)
+            try:
+                return len(next((row for row in reader if row), []))
+            except csv.Error:
+                return 0
+
+        return max(",;\t|", key=header_width)
 
 
 def deduplicate_headers(header):
@@ -98,15 +104,3 @@ def prepare_csv(stream, delimiter_choice):
         at_end = len(extra) < read_size
 
     return [], delimiter or ",", None
-
-
-def preview_csv(stream, delimiter_choice, sample_rows=SAMPLE_ROW_LIMIT):
-    columns, delimiter, body = prepare_csv(stream, delimiter_choice)
-    if body is None:
-        return None, delimiter
-    with body:
-        sample = pd.read_csv(
-            body, sep=delimiter, header=None, names=columns, nrows=sample_rows,
-            dtype_backend="pyarrow",
-        )
-    return sample, delimiter

@@ -6,12 +6,12 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 if __package__:
-    from .csv_preview import SAMPLE_ROW_LIMIT, deduplicate_headers, preview_csv
-    from .csv_streams import BATCH_ROW_LIMIT, iter_csv_chunks
+    from .csv_preview import SAMPLE_ROW_LIMIT, deduplicate_headers
+    from .csv_streams import BATCH_ROW_LIMIT, iter_csv_chunks, preview_csv
     from .data_sources import iter_sources, seekable_input
 else:
-    from csv_preview import SAMPLE_ROW_LIMIT, deduplicate_headers, preview_csv
-    from csv_streams import BATCH_ROW_LIMIT, iter_csv_chunks
+    from csv_preview import SAMPLE_ROW_LIMIT, deduplicate_headers
+    from csv_streams import BATCH_ROW_LIMIT, iter_csv_chunks, preview_csv
     from data_sources import iter_sources, seekable_input
 
 
@@ -36,18 +36,20 @@ def inspect_source(source_path, delimiter_choice="Auto", sample_rows=SAMPLE_ROW_
 
 
 def iter_data_chunks(
-    source, included_cols, conversions, use_pyarrow_engine, delimiter_choice, cancel_event, *, row_limit=None,
+    source, included_cols, use_pyarrow_engine, delimiter_choice, cancel_event, *, row_limit=None, validate_columns=None,
 ):
     if source.extension == ".csv":
         yield from iter_csv_chunks(
-            source.stream, included_cols, conversions, use_pyarrow_engine, delimiter_choice, cancel_event,
-            row_limit=row_limit,
+            source.stream, included_cols, use_pyarrow_engine, delimiter_choice, cancel_event,
+            row_limit=row_limit, validate_columns=validate_columns,
         )
     else:
         batch_size = BATCH_ROW_LIMIT if source.extension == ".parquet" else SAMPLE_ROW_LIMIT
         if row_limit is not None:
             batch_size = min(batch_size, row_limit)
-        yield from _iter_workbook_or_parquet(source, included_cols, batch_size, cancel_event, row_limit=row_limit)
+        yield from _iter_workbook_or_parquet(
+            source, included_cols, batch_size, cancel_event, row_limit=row_limit, validate_columns=validate_columns,
+        )
 
 
 def suggest_float_types(
@@ -64,7 +66,7 @@ def suggest_float_types(
         for source in sources:
             pending = [name for name in numeric_suggestions if updates.get(name) != "float64[pyarrow]"]
             with closing(iter_data_chunks(
-                source, pending, numeric_suggestions, use_pyarrow_engine, delimiter_choice, cancel_event,
+                source, pending, use_pyarrow_engine, delimiter_choice, cancel_event,
                 row_limit=remaining,
             )) as chunks:
                 for chunk in chunks:
@@ -113,24 +115,26 @@ def _float16_profile(series):
 
 
 def _iter_workbook_or_parquet(
-    source, included_cols=None, batch_size=BATCH_ROW_LIMIT, cancel_event=None, *, row_limit=None,
+    source, included_cols=None, batch_size=BATCH_ROW_LIMIT, cancel_event=None, *, row_limit=None, validate_columns=None,
 ):
     cancelled = cancel_event.is_set if cancel_event is not None else lambda: False
     with seekable_input(source, cancel_event) as stream:
         if cancelled():
             return
         if source.extension == ".parquet":
-            yield from _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit)
+            yield from _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit, validate_columns)
         else:
-            yield from _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit)
+            yield from _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit, validate_columns)
 
 
-def _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit):
+def _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit, validate_columns):
     parquet = pq.ParquetFile(stream)
     try:
         schema = parquet.schema_arrow
         names = schema.names
         columns = deduplicate_headers(names)
+        if validate_columns is not None:
+            validate_columns(columns)
         projected = None
         if included_cols is not None and len(set(names)) == len(names):
             wanted = set(included_cols)
@@ -163,7 +167,7 @@ def _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit):
         parquet.close()
 
 
-def _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit):
+def _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit, validate_columns):
     try:
         from openpyxl import load_workbook
     except ImportError as exc:
@@ -172,13 +176,19 @@ def _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit):
     workbook = load_workbook(stream, read_only=True, data_only=True)
     try:
         if not workbook.worksheets:
+            if validate_columns is not None:
+                validate_columns([])
             return
         sheet = workbook.worksheets[0]
         rows = sheet.iter_rows(values_only=True)
         header = next((row for row in rows if any(value is not None for value in row)), ())
         if not header:
+            if validate_columns is not None:
+                validate_columns([])
             return
         columns = deduplicate_headers(header)
+        if validate_columns is not None:
+            validate_columns(columns)
         selected = columns if included_cols is None else included_cols
         positions = {column: index for index, column in enumerate(columns)}
         indexes = [positions.get(column) for column in selected]
@@ -188,7 +198,7 @@ def _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit):
         def project(row):
             return [row[index] if index is not None and index < len(row) else None for index in indexes]
 
-        records = islice((project(row) for row in rows if any(value is not None for value in row)), row_limit)
+        records = islice(map(project, rows), row_limit)
         found_rows = False
         while not cancelled():
             batch = list(islice(records, batch_size))

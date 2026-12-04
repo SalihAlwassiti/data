@@ -11,14 +11,16 @@ import pyarrow.parquet as pq
 
 if __package__:
     from .column_types import (
-        build_converted_table, needs_timestamp_timezone, parse_column_conversion, resolve_timestamp_timezone,
+        build_converted_table, count_format_changes, needs_timestamp_timezone, parse_column_conversion,
+        resolve_timestamp_timezone,
     )
     from .csv_streams import BATCH_ROW_LIMIT
     from .data_sources import iter_sources
     from .tabular_reader import inspect_source, iter_data_chunks
 else:
     from column_types import (
-        build_converted_table, needs_timestamp_timezone, parse_column_conversion, resolve_timestamp_timezone,
+        build_converted_table, count_format_changes, needs_timestamp_timezone, parse_column_conversion,
+        resolve_timestamp_timezone,
     )
     from csv_streams import BATCH_ROW_LIMIT
     from data_sources import iter_sources
@@ -93,8 +95,9 @@ def convert_to_parquet_streaming(
     report_progress,
     report_finished,
     *,
-    coerce_invalid=False,
     sample=None,
+    expected_columns=None,
+    confirm_changes=None,
 ):
     start_time = time.perf_counter()
     final_names = [rename_map.get(col, col) for col in included_cols]
@@ -108,7 +111,25 @@ def convert_to_parquet_streaming(
     input_bytes = 0
     last_ui_update = 0.0
     last_pct = 0.0
-    null_counts = Counter()
+    changed_values = Counter()
+    expected = set(expected_columns) if expected_columns is not None else None
+    selected = set(included_cols)
+
+    def validate_columns(columns):
+        nonlocal expected
+        actual = set(columns)
+        if expected is None:
+            expected = actual
+        missing = (expected | selected) - actual
+        extra = actual - expected
+        if missing or extra:
+            details = []
+            for label, names in (("Missing columns", missing), ("Unexpected columns", extra)):
+                if names:
+                    shown = ", ".join(repr(name) for name in sorted(names)[:8])
+                    count = f" and {len(names) - 8} more" if len(names) > 8 else ""
+                    details.append(f"{label}: {shown}{count}.")
+            raise ValueError(f"Column names do not match the input schema. {' '.join(details)}")
 
     def flush_batch():
         nonlocal writer, temp_path, batch_rows
@@ -159,20 +180,28 @@ def convert_to_parquet_streaming(
                     input_bytes = source.total_input_bytes
                     try:
                         chunks = iter_data_chunks(
-                            source, included_cols, specs, use_pyarrow_engine, delimiter_choice, cancel_event,
+                            source, included_cols, use_pyarrow_engine, delimiter_choice, cancel_event,
+                            validate_columns=validate_columns,
                         )
                         with closing(chunks):
                             for chunk in chunks:
                                 if cancel_event.is_set():
                                     break
                                 if len(chunk):
-                                    table, new_nulls = build_converted_table(chunk, specs, coerce_invalid)
+                                    table = build_converted_table(chunk, specs)
                                     table = table.rename_columns(final_names)
                                     if output_schema is None:
                                         output_schema = table.schema
                                     elif table.schema != output_schema:
-                                        table = table.cast(output_schema)
-                                    null_counts.update({rename_map.get(col, col): count for col, count in new_nulls.items()})
+                                        normalized = table.cast(output_schema)
+                                        for before, after, name in zip(table.columns, normalized.columns, final_names):
+                                            if before.null_count != after.null_count:
+                                                raise ValueError(f"Column '{name}' cannot be written without changing its null values.")
+                                        table = normalized
+                                    for name, series in chunk.items():
+                                        output_name = rename_map.get(name, name)
+                                        if count := count_format_changes(series, table[output_name]):
+                                            changed_values[output_name] += count
                                     batch_tables.append(table)
                                     batch_rows += table.num_rows
                                     row_count += table.num_rows
@@ -192,9 +221,16 @@ def convert_to_parquet_streaming(
                 flush_batch()
                 writer.close()
                 writer = None
-                with open(temp_path, "r+b") as stream:
-                    os.fsync(stream.fileno())
-                output_bytes = os.path.getsize(temp_path)
+                if changed_values and not cancel_event.is_set():
+                    if confirm_changes is None:
+                        names = ", ".join(changed_values)
+                        raise ValueError(f"Conversion requires confirmation of value changes in {names}.")
+                    if not confirm_changes(dict(changed_values)):
+                        cancel_event.set()
+                if not cancel_event.is_set():
+                    with open(temp_path, "r+b") as stream:
+                        os.fsync(stream.fileno())
+                    output_bytes = os.path.getsize(temp_path)
                 if not cancel_event.is_set():
                     os.replace(temp_path, parquet_path)
                     temp_path = None
@@ -217,7 +253,4 @@ def convert_to_parquet_streaming(
         gc.collect()
         pa.default_memory_pool().release_unused()
 
-    if coerce_invalid and not is_error:
-        report_finished(message, False, {col: null_counts[col] for col in final_names})
-    else:
-        report_finished(message, is_error)
+    report_finished(message, is_error)

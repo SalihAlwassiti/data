@@ -192,9 +192,46 @@ def _suggest_integer(non_null):
     return ColumnSuggestion()
 
 
-def build_converted_table(frame, conversions, coerce_invalid=False):
+def suggest_csv_column_type(series):
+    """Infer suggestions from a raw text sample without rewriting the sample."""
+    candidates = _null_empty_strings(series)
+    non_null = candidates.dropna().str.strip()
+    if not non_null.empty:
+        if non_null.str.lower().isin(["true", "false"]).all():
+            return ColumnSuggestion("bool[pyarrow]")
+        numbers = pd.to_numeric(non_null, errors="coerce", dtype_backend="pyarrow")
+        if numbers.notna().all():
+            return infer_column_type(numbers)
+    return infer_column_type(candidates)
+
+
+def _is_text_type(data_type):
+    return pa.types.is_string(data_type) or pa.types.is_large_string(data_type)
+
+
+def _null_empty_strings(series):
+    """Treat exact empty strings as missing for a non-text conversion."""
+    dtype = series.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        source = dtype.pyarrow_dtype
+        value_type = source.value_type if pa.types.is_dictionary(source) else source
+        if _is_text_type(value_type):
+            values = series.array.__arrow_array__()
+            if source != value_type:
+                values = pc.cast(values, value_type)
+            empty = pc.equal(values, "")
+            if pc.any(empty).as_py():
+                values = pc.if_else(empty, pa.scalar(None, type=value_type), values)
+                return pd.Series(values, index=series.index, dtype=pd.ArrowDtype(value_type))
+    elif pd.api.types.is_object_dtype(dtype) or isinstance(dtype, (pd.StringDtype, pd.CategoricalDtype)):
+        empty = series.astype(object).map(lambda value: isinstance(value, str) and value == "")
+        if empty.any():
+            return series.mask(empty)
+    return series
+
+
+def build_converted_table(frame, conversions):
     arrays = []
-    null_counts = {}
     for name, series in frame.items():
         conversion = conversions.get(name)
         if conversion is None:
@@ -203,51 +240,51 @@ def build_converted_table(frame, conversions, coerce_invalid=False):
                 array = array.cast(pa.string())
         else:
             try:
-                array, new_nulls = _convert_column(series, conversion, coerce_invalid)
+                if not _is_text_type(conversion.arrow_type):
+                    series = _null_empty_strings(series)
+                array = _convert_column(series, conversion)
             except _CAST_ERRORS as exc:
                 raise ValueError(f"Column '{name}' failed conversion to {conversion.arrow_type}: {exc}") from exc
-            if coerce_invalid and new_nulls:
-                null_counts[name] = new_nulls
+        if array.null_count != int(series.isna().sum()):
+            raise ValueError(f"Column '{name}' cannot be converted without changing its null values.")
         arrays.append(array)
-    return pa.Table.from_arrays(arrays, names=list(frame.columns)), null_counts
+    return pa.Table.from_arrays(arrays, names=list(frame.columns))
 
 
-def _convert_column(series, conversion, coerce):
+def _convert_column(series, conversion):
     target = conversion.arrow_type
     if pa.types.is_timestamp(target) or pa.types.is_date(target):
         temporal_source = series
         if _is_binary_series(series):
-            text, _ = _as_text(series, coerce)
+            text = _as_text(series)
             temporal_source = pd.Series(text, index=series.index, dtype=pd.ArrowDtype(pa.string()))
         result = cast_temporal(temporal_source, target, conversion.date_format)
         invalid_count = result.null_count - int(series.isna().sum())
-        if invalid_count > 0 and not coerce:
+        if invalid_count > 0:
             bad = series[series.notna() & result.is_null().to_numpy(zero_copy_only=False)].head(5).tolist()
             raise ValueError(f"Unrecognized or invalid date/time value(s): {bad}")
-        return result, invalid_count
+        return result
 
     if pa.types.is_boolean(target):
-        values, decode_nulls = _as_text(series, coerce)
+        values = _as_text(series)
         text = pd.Series(values, index=series.index, dtype=pd.ArrowDtype(pa.string()))
-        text = text.str.strip().replace("", pd.NA).str.lower()
+        text = text.str.strip().str.lower()
         mapped = text.map(_BOOL_VALUES)
         invalid = text.notna() & mapped.isna()
-        if not coerce and invalid.any():
+        if invalid.any():
             raise ValueError(f"Unrecognized boolean value(s): {series[invalid].head(5).tolist()}")
-        return pa.array(mapped, type=target, from_pandas=True), int(invalid.sum()) + decode_nulls
+        return pa.array(mapped, type=target, from_pandas=True)
 
     if pa.types.is_dictionary(target):
-        text, new_nulls = _as_text(series, coerce)
-        return pc.dictionary_encode(text), new_nulls
-    if pa.types.is_string(target) or pa.types.is_large_string(target):
-        return _as_text(series, coerce, target)
+        return pc.dictionary_encode(_as_text(series))
+    if _is_text_type(target):
+        return _as_text(series, target)
 
     try:
         values = pa.array(series, from_pandas=True)
     except _CAST_ERRORS:
-        return _convert_mixed_values(series, target, coerce)
-    result = _cast_with_nulls(values, target) if coerce else _checked_cast(values, target)
-    return result, result.null_count - values.null_count
+        return _convert_mixed_values(series, target)
+    return _checked_cast(values, target)
 
 
 def _is_binary_series(series):
@@ -260,12 +297,10 @@ def _is_binary_series(series):
     return pa.types.is_binary(source) or pa.types.is_large_binary(source) or pa.types.is_fixed_size_binary(source)
 
 
-def _as_text(series, coerce, target=pa.string()):
+def _as_text(series, target=pa.string()):
     if _is_binary_series(series):
-        values = series.array.__arrow_array__()
-        text = _cast_with_nulls(values, target) if coerce else _checked_cast(values, target)
-        return text, text.null_count - values.null_count
-    return series.astype("string[pyarrow]").array.__arrow_array__().cast(target), 0
+        return _checked_cast(series.array.__arrow_array__(), target)
+    return series.astype("string[pyarrow]").array.__arrow_array__().cast(target)
 
 
 def _checked_cast(values, target):
@@ -302,61 +337,36 @@ def _checked_cast(values, target):
     return result
 
 
-def _cast_with_nulls(values, target):
-    """Use Arrow for valid stretches and isolate cells that fail a safe cast."""
-    try:
-        return _checked_cast(values, target)
-    except pa.ArrowNotImplementedError:
-        return pa.nulls(len(values), type=target)
-    except _CAST_ERRORS:
-        if len(values) <= 1:
-            return pa.nulls(len(values), type=target)
-
-    if len(values) >= 256 and (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)):
-        unique = pc.unique(values)
-        if len(unique) * 2 < len(values):
-            converted = _cast_with_nulls(unique, target)
-            return pc.take(converted, pc.index_in(values, value_set=unique))
-
-    midpoint = len(values) // 2
-    return pa.concat_arrays([
-        *_cast_parts(values.slice(0, midpoint), target),
-        *_cast_parts(values.slice(midpoint), target),
-    ])
-
-
-def _cast_parts(values, target):
-    try:
-        part = _checked_cast(values, target)
-    except pa.ArrowNotImplementedError:
-        part = pa.nulls(len(values), type=target)
-    except _CAST_ERRORS:
-        if len(values) > 1:
-            midpoint = len(values) // 2
-            yield from _cast_parts(values.slice(0, midpoint), target)
-            yield from _cast_parts(values.slice(midpoint), target)
-            return
-        part = pa.nulls(len(values), type=target)
-    if isinstance(part, pa.ChunkedArray):
-        yield from part.chunks
-    else:
-        yield part
-
-
-def _convert_mixed_values(series, target, coerce):
+def _convert_mixed_values(series, target):
     """Excel can mix native numbers, strings, and empty cells in the same column."""
     result = []
-    invalid_count = 0
     for value, missing in zip(series, series.isna()):
         if missing:
             result.append(None)
-            continue
-        try:
+        else:
             scalar = pa.array([value], from_pandas=False)
             result.append(_checked_cast(scalar, target)[0].as_py())
-        except _CAST_ERRORS:
-            if not coerce:
-                raise
-            result.append(None)
-            invalid_count += 1
-    return pa.array(result, type=target, from_pandas=False), invalid_count
+    return pa.array(result, type=target, from_pandas=False)
+
+
+def count_format_changes(series, converted):
+    """Count values that do not compare equal after round-tripping the selected type."""
+    try:
+        original = pa.array(series, from_pandas=True)
+        if pa.types.is_dictionary(original.type):
+            original = pc.cast(original, original.type.value_type)
+        if pa.types.is_dictionary(converted.type):
+            converted = pc.cast(converted, converted.type.value_type)
+        if original.type == converted.type or converted.null_count == len(converted):
+            return 0
+        if _is_text_type(original.type) and _is_text_type(converted.type):
+            return 0
+        restored = pc.cast(converted, original.type)
+        different = pc.not_equal(original, restored)
+        if pa.types.is_floating(original.type):
+            both_nan = pc.and_(pc.is_nan(original), pc.is_nan(restored))
+            different = pc.and_(different, pc.invert(both_nan))
+        return pc.sum(different).as_py() or 0
+    except _CAST_ERRORS:
+        # An unsupported round trip cannot establish that the cast is lossless.
+        return len(converted) - converted.null_count
