@@ -1,0 +1,454 @@
+from contextlib import contextmanager
+from dataclasses import dataclass
+import gzip
+import math
+from pathlib import Path
+import tempfile
+import threading
+
+import duckdb
+
+from data_cleaning_tool.duckdb_queries import (
+    classify_data_type, escape_duckdb_glob, is_numeric_category, quote_ident, quote_literal,
+)
+from csv_to_parquet_tool.csv_preview import detect_delimiter
+
+
+EXTENSIONS = (".parquet", ".csv", ".tsv", ".csv.gz", ".tsv.gz")
+DELIMITERS = {"Auto": None, "Comma": ",", "Tab": "\t", "Semicolon": ";", "Pipe": "|"}
+HEADERS = {"First row": True, "No header": False, "Auto": None}
+OPERATORS = (
+    "Equals", "Does not equal", "Greater than", "At least", "Less than", "At most",
+    "Contains", "Starts with", "Is NULL", "Is not NULL", "Is empty",
+)
+METHODS = ("Count rows", "Count values", "Sum", "Average", "Minimum", "Maximum")
+PERIODS = ("As stored", "Day", "Week", "Month", "Year")
+ORDERS = ("Highest value", "Lowest value", "Group ascending")
+PREVIEW_LIMIT = 200
+SCATTER_LIMIT = 1_000
+
+
+class Operation:
+    """One cancellable DuckDB operation with an isolated spill directory."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.connection = None
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise InterruptedError("Operation cancelled.")
+
+    def cancel(self):
+        self.cancelled.set()
+        with self.lock:
+            if self.connection is not None:
+                self.connection.interrupt()
+
+    @contextmanager
+    def connect(self):
+        self.check()
+        with tempfile.TemporaryDirectory(prefix="data-analysis-spill-") as spill:
+            con = duckdb.connect(config={"temp_directory": spill, "threads": "4", "preserve_insertion_order": "true"})
+            try:
+                with self.lock:
+                    self.connection = con
+                self.check()
+                con.execute("SET TimeZone = 'UTC'")
+                yield con
+                self.check()
+            finally:
+                with self.lock:
+                    self.connection = None
+                con.close()
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    data_type: str
+
+    @property
+    def category(self):
+        return classify_data_type(self.data_type)
+
+    @property
+    def numeric(self):
+        return is_numeric_category(self.category) or self.data_type.upper() == "BIGNUM"
+
+    @property
+    def scalar(self):
+        return self.numeric or self.category in ("text", "temporal", "boolean")
+
+    @property
+    def calendar(self):
+        return self.data_type.upper().startswith(("DATE", "TIMESTAMP"))
+
+
+def _file_stamp(path):
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino
+
+
+@dataclass(frozen=True)
+class Source:
+    path: Path
+    relation: str
+    columns: tuple[Column, ...]
+    row_count: int
+    stamp: tuple
+    fallback_columns: tuple[str, ...] = ()
+
+    def column(self, name):
+        for column in self.columns:
+            if column.name == name:
+                return column
+        raise ValueError(f"Select a column from {self.path.name}.")
+
+    def verify(self):
+        if _file_stamp(self.path) != self.stamp:
+            raise ValueError("The input file changed. Reopen it before running analysis or exporting a report.")
+
+
+@dataclass(frozen=True)
+class Filter:
+    column: str
+    operator: str
+    value: str = ""
+
+    def description(self):
+        base = f"{self.column} {self.operator.lower()}"
+        return base if self.operator in ("Is NULL", "Is not NULL", "Is empty") else f"{base} {self.value!r}"
+
+
+@dataclass(frozen=True)
+class Scope:
+    source: Source
+    filters: tuple[Filter, ...] = ()
+
+
+@dataclass(frozen=True)
+class Table:
+    headers: tuple[str, ...]
+    rows: tuple[tuple, ...]
+
+
+@dataclass(frozen=True)
+class Chart:
+    kind: str
+    x_label: str
+    y_label: str
+    points: tuple[tuple, ...]
+
+
+@dataclass(frozen=True)
+class Analysis:
+    title: str
+    scope: Scope
+    row_count: int
+    table: Table
+    notes: tuple[str, ...] = ()
+    chart: Chart | None = None
+
+
+def _csv_scan(con, path_sql, delimiter, header):
+    settings = ["skip=0", "comment=''", "quote='\"'", "escape='\"'"]
+    if delimiter is not None:
+        settings.append(f"delim={quote_literal(delimiter)}")
+    if header is not None:
+        settings.append(f"header={'true' if header else 'false'}")
+    cursor = con.execute(f"SELECT * FROM sniff_csv({path_sql}, {', '.join(settings)})")
+    sniff = dict(zip((col[0] for col in cursor.description), cursor.fetchall()[0], strict=True))
+    columns = tuple(Column(col["name"], col["type"]) for col in sniff["Columns"])
+    if not columns:
+        raise ValueError("The CSV file has no columns.")
+
+    quote = sniff["Quote"] if sniff["Quote"] not in (None, "(empty)") else '"'
+    escape = sniff["Escape"] if sniff["Escape"] not in (None, "(empty)") else quote
+    schema = ", ".join(f"{quote_literal(col.name)}: 'VARCHAR'" for col in columns)
+    relation = (
+        f"read_csv({path_sql}, auto_detect=false, strict_mode=true, skip=0, "
+        f"header={'true' if sniff['HasHeader'] else 'false'}, delim={quote_literal(sniff['Delimiter'])}, "
+        f"quote={quote_literal(quote)}, escape={quote_literal(escape)}, "
+        f"columns={{{schema}}}, allow_quoted_nulls=false, nullstr='')"
+    )
+    return relation, columns, sniff
+
+
+def _csv_cast(column, sniff):
+    name = quote_ident(column.name)
+    value = f"NULLIF({name}, '')"
+    if column.data_type.upper() == "DATE":
+        date_format = sniff.get("DateFormat")
+    elif column.data_type.upper().startswith("TIMESTAMP"):
+        date_format = sniff.get("TimestampFormat")
+    else:
+        date_format = None
+    if date_format:
+        value = f"try_strptime({value}, {quote_literal(date_format)})"
+    return f"TRY_CAST({value} AS {column.data_type})"
+
+
+def _open_csv(con, path_sql, delimiter, header):
+    raw, inferred, sniff = _csv_scan(con, path_sql, delimiter, header)
+    tests = ["COUNT(*)"]
+    casts = {}
+    for column in inferred:
+        if column.scalar and column.category != "text":
+            name = quote_ident(column.name)
+            cast = _csv_cast(column, sniff)
+            casts[column.name] = cast
+            invalid = f"({cast} IS NULL AND {name} IS NOT NULL AND {name} <> '')"
+            # Preserve identifiers with leading zeros even if a reader infers a number.
+            if column.numeric:
+                invalid += f" OR regexp_matches(trim({name}), '^[+-]?0[0-9]+$')"
+            tests.append(f"COUNT_IF({invalid})")
+
+    row_count, *failures = con.execute(f"SELECT {', '.join(tests)} FROM {raw}").fetchall()[0]
+    rejected = tuple(name for name, count in zip(casts, failures, strict=True) if count)
+    effective = []
+    projection = []
+    for column in inferred:
+        name = quote_ident(column.name)
+        if column.name in casts and column.name not in rejected:
+            effective.append(column)
+            projection.append(f"{casts[column.name]} AS {name}")
+        else:
+            effective.append(Column(column.name, "VARCHAR"))
+            projection.append(name)
+    return f"(SELECT {', '.join(projection)} FROM {raw})", tuple(effective), row_count, rejected
+
+
+def open_source(con, source_path, delimiter_choice="Auto", header_choice="First row"):
+    path = Path(source_path).resolve(strict=True)
+    if not path.is_file() or not path.name.lower().endswith(EXTENSIONS):
+        raise ValueError("Select a Parquet, CSV, TSV, or gzip-compressed CSV/TSV file.")
+    stamp = _file_stamp(path)
+    path_sql = quote_literal(escape_duckdb_glob(path.as_posix()))
+    if path.suffix.lower() == ".parquet":
+        relation = f"read_parquet({path_sql})"
+        desc = con.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
+        columns = tuple(Column(row[0], row[1]) for row in desc)
+        row_count = con.execute(f"SELECT COUNT(*) FROM {relation}").fetchall()[0][0]
+        rejected = ()
+    else:
+        delimiter = DELIMITERS[delimiter_choice]
+        if delimiter is None and path.name.lower().endswith((".tsv", ".tsv.gz")):
+            delimiter = "\t"
+        elif delimiter is None:
+            opener = gzip.open if path.suffix.lower() == ".gz" else open
+            with opener(path, "rb") as stream:
+                delimiter = detect_delimiter(stream.read(65_536).decode("utf-8-sig", errors="surrogateescape"))
+        relation, columns, row_count, rejected = _open_csv(con, path_sql, delimiter, HEADERS[header_choice])
+    source = Source(path, relation, columns, row_count, stamp, rejected)
+    source.verify()
+    return source
+
+
+def _scoped_from(con, scope):
+    scope.source.verify()
+    predicates = []
+    params = []
+    comparisons = {
+        "Equals": "=", "Does not equal": "<>", "Greater than": ">", "At least": ">=",
+        "Less than": "<", "At most": "<=",
+    }
+    for rule in scope.filters:
+        column = scope.source.column(rule.column)
+        name = quote_ident(column.name)
+        op = rule.operator
+        if op in ("Is NULL", "Is not NULL"):
+            predicates.append(f"{name} {op.upper()}")
+        elif op in ("Contains", "Starts with", "Is empty"):
+            if column.category != "text":
+                raise ValueError(f"{op} requires a text column. {column.name} is {column.data_type}.")
+            if op == "Is empty":
+                predicates.append(f"{name} = ''")
+            else:
+                function = "contains" if op == "Contains" else "starts_with"
+                predicates.append(f"{function}({name}, ?)")
+                params.append(rule.value)
+        elif op in comparisons:
+            if not column.scalar:
+                raise ValueError(f"{column.name} supports only NULL filters.")
+            if column.category != "text":
+                parsed = con.execute(f"SELECT TRY_CAST(? AS {column.data_type})", [rule.value]).fetchall()[0][0]
+                if parsed is None:
+                    raise ValueError(f"{rule.value!r} is not valid for {column.name} ({column.data_type}).")
+            predicates.append(f"{name} {comparisons[op]} CAST(? AS {column.data_type})")
+            params.append(rule.value)
+        else:
+            raise ValueError("Select a filter operator from the list.")
+    where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+    return f"FROM {scope.source.relation} AS analysis_source{where}", params
+
+
+def _row_count(con, scope, clause, params):
+    if not scope.filters:
+        return scope.source.row_count
+    return con.execute(f"SELECT COUNT(*) {clause}", params).fetchall()[0][0]
+
+
+def preview(con, scope):
+    clause, params = _scoped_from(con, scope)
+    rows = con.execute(f"SELECT * {clause} LIMIT {PREVIEW_LIMIT}", params).fetchall()
+    count = _row_count(con, scope, clause, params)
+    scope.source.verify()
+    return count, Table(tuple(col.name for col in scope.source.columns), tuple(rows))
+
+
+def _finite(column, *, as_double=False):
+    name = quote_ident(column.name)
+    value = f"TRY_CAST({name} AS DOUBLE)"
+    return f"CASE WHEN isfinite({value}) THEN {value if as_double else name} END"
+
+
+def profile(con, scope):
+    clause, params = _scoped_from(con, scope)
+    expressions = ["COUNT(*)"]
+    for column in scope.source.columns:
+        name = quote_ident(column.name)
+        expressions.extend((
+            f"COUNT(*) - COUNT({name})",
+            f"COALESCE(COUNT_IF({name} = ''), 0)" if column.category == "text" else "NULL",
+            f"approx_count_distinct({name})",
+        ))
+        if column.numeric:
+            finite = _finite(column)
+            numeric = _finite(column, as_double=True)
+            expressions.extend((
+                f"MIN({finite})", f"MAX({finite})", f"AVG({numeric})", f"approx_quantile({numeric}, 0.5)",
+                f"STDDEV_SAMP({numeric})", f"COUNT({name}) - COUNT({numeric})",
+            ))
+        elif column.category == "temporal":
+            expressions.extend((f"MIN({name})", f"MAX({name})", "NULL", "NULL", "NULL", "NULL"))
+        else:
+            expressions.extend(("NULL",) * 6)
+    count, *values = con.execute(f"SELECT {', '.join(expressions)} {clause}", params).fetchall()[0]
+    rows = tuple(
+        (column.name, column.data_type, *values[index * 9:index * 9 + 9])
+        for index, column in enumerate(scope.source.columns)
+    )
+    scope.source.verify()
+    return Analysis(
+        "Column profile", scope, count,
+        Table(("Column", "Type", "NULLs", "Empty strings", "Distinct (approx.)", "Min", "Max",
+               "Mean", "Median (approx.)", "Std. dev. (sample)", "Non-finite"), rows),
+        ("Distinct counts exclude NULL. Numeric statistics exclude NaN and infinity.",),
+    )
+
+
+def group_summary(con, scope, group_name, method, measure_name=None, period="As stored", order="Highest value", limit=20):
+    group = scope.source.column(group_name)
+    if not group.scalar:
+        raise ValueError("Choose a text, numeric, Boolean, or temporal group column.")
+    if method not in METHODS or period not in PERIODS or order not in ORDERS or not 1 <= limit <= 100:
+        raise ValueError("Choose a supported summary method, sort order, and result limit.")
+    if period != "As stored" and not group.calendar:
+        raise ValueError("Calendar grouping requires a date or timestamp column.")
+
+    key = quote_ident(group.name)
+    if period != "As stored":
+        key = f"date_trunc('{period.lower()}', {key})"
+    if method == "Count rows":
+        aggregate = "COUNT(*)"
+        metric = method
+    else:
+        measure = scope.source.column(measure_name)
+        metric = f"{method} of {measure.name}"
+        if method == "Count values":
+            aggregate = f"COUNT({quote_ident(measure.name)})"
+        else:
+            if not measure.numeric:
+                raise ValueError(f"{method} requires a numeric measure.")
+            function = {"Sum": "SUM", "Average": "AVG", "Minimum": "MIN", "Maximum": "MAX"}[method]
+            aggregate = f"{function}({_finite(measure)})"
+
+    clause, params = _scoped_from(con, scope)
+    sorting = {
+        "Highest value": "metric_value DESC NULLS LAST, group_key ASC NULLS LAST",
+        "Lowest value": "metric_value ASC NULLS LAST, group_key ASC NULLS LAST",
+        "Group ascending": "group_key ASC NULLS LAST",
+    }[order]
+    result = con.execute(
+        f"SELECT {key} AS group_key, COUNT(*) AS group_rows, {aggregate} AS metric_value, "
+        f"COUNT(*) OVER () AS group_count, SUM(COUNT(*)) OVER () AS scope_rows "
+        f"{clause} GROUP BY 1 ORDER BY {sorting} LIMIT {int(limit)}", params,
+    ).fetchall()
+    scope.source.verify()
+    total_groups = result[0][3] if result else 0
+    scope_rows = result[0][4] if result else 0
+    rows = tuple(row[:3] for row in result)
+    label = group.name if period == "As stored" else f"{group.name} ({period.lower()})"
+    notes = [f"Showing {len(rows):,} of {total_groups:,} groups. Order: {order.lower()}."]
+    if method == "Count values":
+        notes.append("Count values excludes NULL.")
+    elif method != "Count rows":
+        notes.append("The measure excludes NULL, NaN, and infinity.")
+    kind = "line" if period != "As stored" and order == "Group ascending" else "bars"
+    if kind == "line":
+        notes.append("The trend chart omits NULL dates. Timestamps with time zones are grouped in UTC.")
+    points = tuple((value, metric_value) for value, _, metric_value in rows)
+    return Analysis(
+        f"{metric} by {label}", scope, scope_rows, Table((label, "Group rows", metric), rows),
+        tuple(notes), Chart(kind, label, metric, points) if points else None,
+    )
+
+
+def correlation(con, scope, x_name, y_name):
+    x, y = scope.source.column(x_name), scope.source.column(y_name)
+    if not x.numeric or not y.numeric or x == y:
+        raise ValueError("Select two different numeric columns.")
+    clause, params = _scoped_from(con, scope)
+    pairs = f"SELECT {_finite(x, as_double=True)} AS x, {_finite(y, as_double=True)} AS y {clause}"
+    count, paired, coefficient = con.execute(
+        f"SELECT COUNT(*), COUNT_IF(x IS NOT NULL AND y IS NOT NULL), corr(x, y) FROM ({pairs})", params,
+    ).fetchall()[0]
+    if coefficient is not None and not math.isfinite(coefficient):
+        coefficient = None
+    rows = con.execute(
+        f"SELECT x, y FROM ({pairs}) WHERE x IS NOT NULL AND y IS NOT NULL LIMIT {SCATTER_LIMIT}", params,
+    ).fetchall()
+    scope.source.verify()
+    notes = [
+        "Pearson r uses all finite pairs in the filtered data.",
+        f"The scatter plot uses the first {len(rows):,} finite pairs in source order.",
+    ]
+    if coefficient is None:
+        notes.append("Correlation requires at least two usable pairs and variation in both columns.")
+    return Analysis(
+        f"Correlation of {x.name} and {y.name}", scope, count,
+        Table(("X", "Y", "Finite pairs", "Pearson r"), ((x.name, y.name, paired or 0, coefficient),)),
+        tuple(notes), Chart("scatter", x.name, y.name, tuple(rows)) if rows else None,
+    )
+
+
+def distribution(con, scope, column_name, bins=20):
+    column = scope.source.column(column_name)
+    if not column.numeric or not isinstance(bins, int) or not 1 <= bins <= 100:
+        raise ValueError("Select a numeric column and between 1 and 100 bins.")
+    clause, params = _scoped_from(con, scope)
+    source = f"SELECT {_finite(column, as_double=True)} AS v {clause}"
+    count, valid, low, high = con.execute(f"SELECT COUNT(*), COUNT(v), MIN(v), MAX(v) FROM ({source})", params).fetchall()[0]
+    rows = ()
+    if valid:
+        if low == high:
+            rows = ((low, high, valid),)
+        else:
+            # Scaling before computing the span avoids overflowing on extreme finite doubles.
+            scale = max(abs(low), abs(high))
+            left, right = low / scale, high / scale
+            width = (right - left) / bins
+            counts = dict(con.execute(
+                f"SELECT greatest(0, least(?, CAST(floor((v / ? - ?) / ?) AS INTEGER))) AS bin, COUNT(*) "
+                f"FROM ({source}) WHERE v IS NOT NULL GROUP BY 1", [bins - 1, scale, left, width, *params],
+            ).fetchall())
+            edges = [low, *((left + (right - left) * index / bins) * scale for index in range(1, bins)), high]
+            rows = tuple((edges[index], edges[index + 1], counts.get(index, 0)) for index in range(bins))
+    scope.source.verify()
+    notes = (f"{count - valid:,} NULL or non-finite values excluded. The last interval includes its upper bound.",)
+    return Analysis(
+        f"Distribution of {column.name}", scope, count, Table(("Lower bound", "Upper bound", "Count"), rows),
+        notes, Chart("histogram", column.name, "Count", rows) if rows else None,
+    )
