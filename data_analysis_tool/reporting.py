@@ -32,8 +32,8 @@ def _plot_label(value, max_length=36):
     return label if len(label) <= max_length else label[:max_length - 1] + "…"
 
 
-def render_chart(chart):
-    """Render the same chart for desktop preview and the self-contained report."""
+def render_chart(chart, *, dark=False):
+    """Render a chart image for the desktop preview or self-contained HTML report."""
     if chart is None or not chart.points:
         return None
 
@@ -41,19 +41,39 @@ def render_chart(chart):
     from matplotlib.dates import AutoDateLocator, ConciseDateFormatter
     from matplotlib.figure import Figure
 
+    if dark:
+        surface = "#1b1d1f"
+        spine_color = "#3e4247"
+        tick_color = "#9ca3af"
+        label_color = "#dce4ee"
+        series_color = "#3b8ed0"
+        zero_color = "#6b7280"
+        grid_color = "#3e4247"
+        grid_alpha = 0.55
+    else:
+        surface = "white"
+        spine_color = "#b9c6d6"
+        tick_color = "#35465c"
+        label_color = "#293e55"
+        series_color = "#1976ad"
+        zero_color = "#536981"
+        grid_color = "#b9c6d6"
+        grid_alpha = 0.28
+
     if chart.kind == "bars":
         height = min(16, max(3.2, 0.32 * len(chart.points) + 1.3))
     else:
         height = 3.6
-    figure = Figure(figsize=(8.4, height), dpi=110, facecolor="white", layout="constrained")
+    figure = Figure(figsize=(8.4, height), dpi=110, facecolor=surface, layout="constrained")
     axes = figure.add_subplot()
+    axes.set_facecolor(surface)
     axes.spines[["top", "right"]].set_visible(False)
-    axes.spines[["left", "bottom"]].set_color("#b9c6d6")
+    axes.spines[["left", "bottom"]].set_color(spine_color)
     axes.set_axisbelow(True)
-    axes.tick_params(colors="#35465c", labelsize=9)
-    axes.xaxis.label.set_color("#293e55")
-    axes.yaxis.label.set_color("#293e55")
-    color = "#1976ad"
+    axes.tick_params(colors=tick_color, labelsize=9)
+    axes.xaxis.label.set_color(label_color)
+    axes.yaxis.label.set_color(label_color)
+    color = series_color
 
     if chart.kind == "bars":
         rows = [(key, float(value)) for key, value in chart.points if value is not None and math.isfinite(float(value))]
@@ -65,18 +85,18 @@ def render_chart(chart):
         axes.set_yticks(positions, [_plot_label(key) for key in labels])
         axes.invert_yaxis()
         axes.set_xlabel(_plot_label(chart.y_label, 70))
-        axes.grid(axis="x", alpha=0.22)
-        axes.axvline(0, color="#536981", linewidth=0.7)
+        axes.grid(axis="x", color=grid_color, alpha=grid_alpha)
+        axes.axvline(0, color=zero_color, linewidth=0.7)
     elif chart.kind == "histogram":
         bounds = [(low, high) for low, high, _ in chart.points]
         positions = range(len(bounds))
         axes.bar(positions, [count for _, _, count in chart.points], color=color, width=0.94)
         step = max(1, math.ceil(len(bounds) / 6))
         ticks = list(positions)[::step]
-        axes.set_xticks(ticks, [f"{bounds[i][0]:.4g}\\nto {bounds[i][1]:.4g}" for i in ticks])
+        axes.set_xticks(ticks, [f"{bounds[i][0]:.4g}\nto {bounds[i][1]:.4g}" for i in ticks])
         axes.set_xlabel(_plot_label(chart.x_label, 70))
         axes.set_ylabel(chart.y_label)
-        axes.grid(axis="y", alpha=0.22)
+        axes.grid(axis="y", color=grid_color, alpha=grid_alpha)
     else:
         points = [(x, y) for x, y in chart.points if x is not None and y is not None and math.isfinite(float(y))]
         if not points:
@@ -88,10 +108,10 @@ def render_chart(chart):
             axes.xaxis.set_major_locator(locator)
             axes.xaxis.set_major_formatter(ConciseDateFormatter(locator))
         else:
-            axes.scatter(x, y, color=color, alpha=0.52, s=17, linewidths=0)
+            axes.scatter(x, y, color=color, alpha=0.58 if dark else 0.52, s=17, linewidths=0)
         axes.set_xlabel(_plot_label(chart.x_label, 70))
         axes.set_ylabel(_plot_label(chart.y_label, 70))
-        axes.grid(alpha=0.22)
+        axes.grid(color=grid_color, alpha=grid_alpha)
 
     output = BytesIO()
     FigureCanvasAgg(figure).print_png(output)
