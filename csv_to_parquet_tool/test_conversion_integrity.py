@@ -3,8 +3,10 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
+from openpyxl import Workbook
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -163,6 +165,48 @@ class ConversionIntegrityTest(unittest.TestCase):
         self.assertTrue(failed)
         self.assertIn("Unrecognized boolean", message)
         self.assertFalse(output.exists())
+
+    def test_xlsx_formulas_use_cached_results_or_report_the_missing_cell(self):
+        source = self.root / "formulas.xlsx"
+        workbook = Workbook()
+        workbook.active.title = "Calculations"
+        workbook.active.append(["A", "B", "Product"])
+        workbook.active.append([1, 2, None])
+        workbook.active.append([2, 3, "=A3*B3"])
+        workbook.save(source)
+        _, sample, _ = inspect_source(source)
+        self.assertEqual(sample["Product"].tolist(), [None, "=A3*B3"])
+
+        output = self.root / "output.parquet"
+        output.write_bytes(b"earlier export")
+        types = {"A": "int64[pyarrow]", "Product": "int64[pyarrow]"}
+        with (
+            patch.object(parquet_conversion, "BATCH_ROW_LIMIT", 1),
+            patch("csv_to_parquet_tool.tabular_reader.SAMPLE_ROW_LIMIT", 1),
+        ):
+            message, failed = self.convert(source, output, types)
+        self.assertTrue(failed)
+        self.assertIn("'Calculations', cell C3, has no cached result", message)
+        self.assertEqual(output.read_bytes(), b"earlier export")
+        self.assertFalse(list(self.root.glob(".parquet-conversion-*.tmp")))
+
+        message, failed = self.convert(source, output, {"A": types["A"]})
+        self.assertFalse(failed, message)
+        self.assertEqual(pq.read_table(output)["A"].to_pylist(), [1, 2])
+
+        cached = self.root / "cached.xlsx"
+        worksheet_path = "xl/worksheets/sheet1.xml"
+        with ZipFile(source) as original, ZipFile(cached, "w") as modified:
+            for name in original.namelist():
+                contents = original.read(name)
+                if name == worksheet_path:
+                    sheet = ElementTree.fromstring(contents)
+                    sheet.find(".//{*}c[@r='C3']/{*}v").text = "6"
+                    contents = ElementTree.tostring(sheet)
+                modified.writestr(name, contents)
+        message, failed = self.convert(cached, output, types)
+        self.assertFalse(failed, message)
+        self.assertEqual(pq.read_table(output)["Product"].to_pylist(), [None, 6])
 
 
 if __name__ == "__main__":

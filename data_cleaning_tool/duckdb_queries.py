@@ -158,13 +158,53 @@ def build_source_relation_sql(source_path):
     return f"read_csv_auto({quote_literal(escaped_file)})"
 
 
-def preserve_csv_text_blanks(relation, columns):
-    """Keep empty text cells distinct from NULL after inferring with empty fields as NULL."""
-    text_columns = [quote_literal(name) for name, duck_type in columns if duck_type == "VARCHAR"]
-    if not text_columns:
-        return relation
-    types = ", ".join(f"{quote_literal(name)}: {quote_literal(duck_type)}" for name, duck_type in columns)
-    return f"{relation[:-1]}, types={{{types}}}, force_not_null=[{', '.join(text_columns)}])"
+def _sniff_csv(con, path_sql, settings):
+    args = ", ".join((path_sql, *settings))
+    cursor = con.execute(f"SELECT * FROM sniff_csv({args})")
+    return dict(zip((column[0] for column in cursor.description), cursor.fetchall()[0], strict=True))
+
+
+def infer_csv_schema(con, path_sql, settings=()):
+    """Scan all rows for types and retain the sampled types for fallback notices."""
+    sampled = _sniff_csv(con, path_sql, settings)
+    settings = [*settings, "sample_size=-1"]
+    if not any(option.startswith("header=") for option in settings):
+        settings.append(f"header={str(sampled['HasHeader']).lower()}")
+    sniff = _sniff_csv(con, path_sql, settings)
+    sampled_types = {column["name"]: column["type"] for column in sampled["Columns"]}
+    return sniff, sampled_types
+
+
+def csv_relation_sql(path_sql, sniff, columns, *, keep_text_blanks=False, allow_quoted_nulls=True):
+    """Reuse the detected schema and dialect on subsequent scans."""
+    options = ["auto_detect=false", "strict_mode=true", f"skip={sniff['SkipRows']}"]
+    for option, key in (("delim", "Delimiter"), ("quote", "Quote"), ("escape", "Escape"), ("comment", "Comment")):
+        value = sniff[key]
+        options.append(f"{option}={quote_literal('' if value in (None, '(empty)') else value)}")
+    options.append(f"header={str(sniff['HasHeader']).lower()}")
+    options.append(f"allow_quoted_nulls={str(allow_quoted_nulls).lower()}")
+    schema = ", ".join(f"{quote_literal(name)}: {quote_literal(kind)}" for name, kind in columns.items())
+    options.append(f"columns={{{schema}}}")
+    for option, key in (("dateformat", "DateFormat"), ("timestampformat", "TimestampFormat")):
+        if sniff[key]:
+            options.append(f"{option}={quote_literal(sniff[key])}")
+    if keep_text_blanks:
+        text_names = [quote_literal(name) for name, kind in columns.items() if kind == "VARCHAR"]
+        if text_names:
+            options.append(f"force_not_null=[{', '.join(text_names)}]")
+    return f"read_csv({path_sql}, {', '.join(options)})"
+
+
+def csv_numeric_loss(column, category):
+    token = f"trim({column})"
+    leading_zeros = f"regexp_matches({token}, '^[+-]?0[0-9]+$')"
+    if category != "float":
+        return leading_zeros
+    # Widening a mixed column to DOUBLE can round integers that had fit in BIGINT.
+    return (
+        f"{leading_zeros} OR CASE WHEN regexp_matches({token}, '^[+-]?[0-9]{{16,}}$') THEN "
+        f"TRY_CAST({token} AS BIGNUM) IS DISTINCT FROM TRY_CAST(TRY_CAST({token} AS DOUBLE) AS BIGNUM) END"
+    )
 
 
 def build_null_sum_expr(kept_cols):

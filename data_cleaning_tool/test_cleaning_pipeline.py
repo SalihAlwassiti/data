@@ -1,4 +1,6 @@
 import gzip
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 import tempfile
 import unittest
@@ -76,7 +78,7 @@ class CleaningPipelineTest(unittest.TestCase):
         self.assertEqual(sample["num"].to_pylist(), [1, None, 3])
         self.assertEqual(stats["note"]["null_pct"], "0%")
 
-    def test_csv_conversion_retries_preserve_late_values_and_unaffected_types(self):
+    def test_csv_text_fallback_preserves_late_values_and_unaffected_types(self):
         with tempfile.TemporaryDirectory() as d, duckdb.connect() as con:
             source = Path(d, "source.csv.gz")
             with gzip.open(source, "wt", encoding="utf-8") as stream:
@@ -105,29 +107,23 @@ class CleaningPipelineTest(unittest.TestCase):
             rows = con.execute("SELECT * FROM read_parquet(?) WHERE NOT flag", [str(destination)]).fetchall()
             self.assertEqual(rows, [("12:26", "unknown", 5, False)])
 
-    def test_csv_retries_when_a_later_statistics_query_reports_the_conversion(self):
-        summarize = workers.compute_preview_summary
-
-        def summary_before_median(con, relation, column_types, **options):
-            if dict(column_types)["numMinutes"] == "DOUBLE":
-                # Exercise the same conversion failure when it surfaces only in the median scan.
-                return 30_001, 0, {}, [12.5, 12.5, 12.5]
-            return summarize(con, relation, column_types, **options)
-
-        with tempfile.TemporaryDirectory() as d:
+    def test_csv_inference_preserves_late_fractions_identifiers_and_timestamps(self):
+        with tempfile.TemporaryDirectory() as d, duckdb.connect() as con:
             source = Path(d, "source.csv.gz")
             with gzip.open(source, "wt", encoding="utf-8") as stream:
-                stream.write("numMinutes,label\n")
-                stream.write("12.5,valid\n" * 30_000)
-                stream.write("12:26,mixed\n")
-            with patch.object(workers, "compute_preview_summary", side_effect=summary_before_median):
-                _, _, specs, count, _, numeric, _, _, _ = worker_result(
-                    workers.load_source_worker, str(source), build_source_relation_sql(str(source)),
-                )
-        self.assertEqual(count, 30_001)
-        self.assertEqual(specs[0]["csv_inferred_type"], "DOUBLE")
-        self.assertEqual(specs[0]["duck_type"], "VARCHAR")
-        self.assertFalse(numeric)
+                stream.write("amount,code,stamp,flag,wide\n")
+                stream.write("12,1,2024-01-01,true,9007199254740993\n" * 60_000)
+                stream.write("12.5,001,2024-01-01 08:07:06,false,12.5\n")
+            _, relation, specs, count, _, _, _, sample, _ = worker_result(
+                workers.load_source_worker, str(source), build_source_relation_sql(str(source)),
+            )
+            self.assertEqual(count, 60_001)
+            self.assertEqual([spec["duck_type"] for spec in specs], ["DOUBLE", "VARCHAR", "TIMESTAMP", "BOOLEAN", "VARCHAR"])
+            self.assertEqual(sample["wide"][0].as_py(), "9007199254740993")
+            self.assertEqual(
+                con.execute(f"SELECT * FROM {relation} WHERE NOT flag").fetchall(),
+                [(12.5, "001", datetime(2024, 1, 1, 8, 7, 6), False, "12.5")],
+            )
 
     def test_cast_filter_fill_and_dedup_execute_in_order(self):
         source = """(VALUES
@@ -178,6 +174,18 @@ class CleaningPipelineTest(unittest.TestCase):
         sample, _, _, _, _ = worker_result(workers.preview_worker, plan(source, columns), False)
         self.assertEqual(sample["a"].to_pylist(), ["1", "2", "9", "bad", "4.0", "4.0"])
         self.assertEqual(sample["b"].to_pylist(), ["1", "2", "9", "NaN", "2.0", "2.0"])
+
+    def test_average_fill_preserves_large_integers_in_preview_and_export(self):
+        source = "(VALUES (9007199254740993::BIGINT), (9007199254740994), (NULL)) AS src(amount)"
+        cleaned = plan(source, [column("amount", "BIGINT", fill="Average")])
+        expected = [Decimal("9007199254740993"), Decimal("9007199254740994"), Decimal("9007199254740993.5")]
+        sample, _, _, _, _ = worker_result(workers.preview_worker, cleaned, False)
+        self.assertEqual(sample["amount"].to_pylist(), expected)
+        with tempfile.TemporaryDirectory() as d, duckdb.connect() as con:
+            destination = Path(d, "filled.parquet")
+            worker_result(workers.export_worker, cleaned, ["amount"], str(destination), True, "all", None)
+            rows = con.execute("SELECT amount FROM read_parquet(?)", [str(destination)]).fetchall()
+            self.assertEqual(rows, [(value,) for value in expected])
 
     def test_dedup_preserves_null_keys_and_whole_rows_use_all_columns(self):
         source = """(VALUES

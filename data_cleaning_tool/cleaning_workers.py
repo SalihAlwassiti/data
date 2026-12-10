@@ -10,15 +10,15 @@ import duckdb
 if __package__:
     from .display_formatting import format_numeric_stat
     from .duckdb_queries import (
-        build_null_sum_expr, classify_data_type, compute_preview_summary, escape_duckdb_glob,
-        fetch_arrow_compat, get_pyarrow_parquet_schema_map, is_numeric_category, preserve_csv_text_blanks,
+        build_null_sum_expr, classify_data_type, compute_preview_summary, csv_numeric_loss, csv_relation_sql,
+        escape_duckdb_glob, fetch_arrow_compat, get_pyarrow_parquet_schema_map, infer_csv_schema, is_numeric_category,
         quote_ident, quote_literal,
     )
 else:
     from display_formatting import format_numeric_stat
     from duckdb_queries import (
-        build_null_sum_expr, classify_data_type, compute_preview_summary, escape_duckdb_glob,
-        fetch_arrow_compat, get_pyarrow_parquet_schema_map, is_numeric_category, preserve_csv_text_blanks,
+        build_null_sum_expr, classify_data_type, compute_preview_summary, csv_numeric_loss, csv_relation_sql,
+        escape_duckdb_glob, fetch_arrow_compat, get_pyarrow_parquet_schema_map, infer_csv_schema, is_numeric_category,
         quote_ident, quote_literal,
     )
 
@@ -98,18 +98,34 @@ def read_source_stats(con, relation, types):
     return total_rows, total_nulls, numeric_stats, col_stats, sample
 
 
-def read_source_with_fallbacks(con, source_relation, column_types, *, is_csv):
-    """Retry CSV conversion failures with just the affected columns read as text."""
-    types = dict(column_types)
-    fallback_types = {}
+def read_csv_source(con, source_path):
+    path_sql = quote_literal(escape_duckdb_glob(source_path.replace("\\", "/")))
+    sniff, sampled_types = infer_csv_schema(con, path_sql)
+    types = {column["name"]: column["type"] for column in sniff["Columns"]}
+    checks = {
+        name: csv_numeric_loss(quote_ident(name), category)
+        for name, kind in types.items() if is_numeric_category(category := classify_data_type(kind))
+    }
+    if checks:
+        check_cancelled()
+        raw = csv_relation_sql(path_sql, sniff, dict.fromkeys(types, "VARCHAR"))
+        aggregates = ", ".join(f"COUNT_IF({check})" for check in checks.values())
+        failures = con.execute(f"SELECT {aggregates} FROM {raw}").fetchall()[0]
+        for name, count in zip(checks, failures, strict=True):
+            if count:
+                types[name] = "VARCHAR"
+    fallback_types = {
+        name: sampled_types[name] for name, kind in types.items()
+        if kind == "VARCHAR" and sampled_types.get(name, "VARCHAR") != "VARCHAR"
+    }
     while True:
         check_cancelled()
-        relation = preserve_csv_text_blanks(source_relation, types.items()) if is_csv else source_relation
+        relation = csv_relation_sql(path_sql, sniff, types, keep_text_blanks=True)
         try:
             stats = read_source_stats(con, relation, types)
         except duckdb.ConversionException as exc:
             message = str(exc)
-            if not is_csv or not message.startswith("Conversion Error: CSV Error on Line:"):
+            if not message.startswith("Conversion Error: CSV Error on Line:"):
                 raise
             match = CSV_CONVERSION_COLUMN.search(message)
             if match is None or match[1] not in types or types[match[1]] == "VARCHAR":
@@ -125,22 +141,19 @@ def load_source_worker(source_path, rel_sql, report_finished, report_error):
     start = time.perf_counter()
     try:
         with worker_connection() as con:
-            desc_rows = con.execute(f"DESCRIBE SELECT * FROM {rel_sql}").fetchall()
-            if not desc_rows:
-                raise ValueError("No columns were found in the selected file.")
-            column_types = [(desc[0], desc[1]) for desc in desc_rows]
             is_parquet_input = source_path.lower().endswith(".parquet")
             if is_parquet_input:
+                desc_rows = con.execute(f"DESCRIBE SELECT * FROM {rel_sql}").fetchall()
+                types = {desc[0]: desc[1] for desc in desc_rows}
                 pa_dtype_map = get_pyarrow_parquet_schema_map(source_path)
                 if not pa_dtype_map:
                     empty = fetch_arrow_compat(con, f"SELECT * FROM {rel_sql} LIMIT 0")
                     pa_dtype_map = {field.name: str(field.type) for field in empty.schema}
+                fallback_types = {}
+                stats = read_source_stats(con, rel_sql, types)
             else:
                 pa_dtype_map = {}
-
-            rel_sql, types, fallback_types, stats = read_source_with_fallbacks(
-                con, rel_sql, column_types, is_csv=not is_parquet_input,
-            )
+                rel_sql, types, fallback_types, stats = read_csv_source(con, source_path)
             col_specs = []
             for name, duck_type in types.items():
                 spec = {

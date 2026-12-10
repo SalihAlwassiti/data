@@ -27,7 +27,7 @@ def inspect_source(source_path, delimiter_choice="Auto", sample_rows=SAMPLE_ROW_
             if source.extension == ".csv":
                 sample, delimiter = preview_csv(source.stream, delimiter_choice, sample_rows)
             else:
-                with closing(_iter_workbook_or_parquet(source, batch_size=sample_rows)) as chunks:
+                with closing(_iter_workbook_or_parquet(source, batch_size=sample_rows, preview=True)) as chunks:
                     sample = next(chunks, None)
                 delimiter = None
             if sample is not None and len(sample.columns):
@@ -115,7 +115,8 @@ def _float16_profile(series):
 
 
 def _iter_workbook_or_parquet(
-    source, included_cols=None, batch_size=BATCH_ROW_LIMIT, cancel_event=None, *, row_limit=None, validate_columns=None,
+    source, included_cols=None, batch_size=BATCH_ROW_LIMIT, cancel_event=None, *,
+    row_limit=None, validate_columns=None, preview=False,
 ):
     cancelled = cancel_event.is_set if cancel_event is not None else lambda: False
     with seekable_input(source, cancel_event) as stream:
@@ -124,7 +125,7 @@ def _iter_workbook_or_parquet(
         if source.extension == ".parquet":
             yield from _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit, validate_columns)
         else:
-            yield from _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit, validate_columns)
+            yield from _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit, validate_columns, preview)
 
 
 def _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit, validate_columns):
@@ -167,46 +168,72 @@ def _iter_parquet(stream, included_cols, batch_size, cancelled, row_limit, valid
         parquet.close()
 
 
-def _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit, validate_columns):
+def _iter_xlsx(stream, included_cols, batch_size, cancelled, row_limit, validate_columns, preview):
     try:
         from openpyxl import load_workbook
     except ImportError as exc:
         raise ValueError("Reading XLSX files requires openpyxl. Install it with: python -m pip install openpyxl") from exc
 
-    workbook = load_workbook(stream, read_only=True, data_only=True)
-    try:
+    with (
+        closing(load_workbook(stream, read_only=True, data_only=True)) as workbook,
+        closing(load_workbook(stream, read_only=True, data_only=False)) as formulas,
+    ):
         if not workbook.worksheets:
             if validate_columns is not None:
                 validate_columns([])
             return
         sheet = workbook.worksheets[0]
-        rows = sheet.iter_rows(values_only=True)
-        header = next((row for row in rows if any(value is not None for value in row)), ())
-        if not header:
+        formula_sheet = formulas.worksheets[0]
+
+        def cell_value(values, cells, index, *, show_formula=False):
+            if index is None or index >= len(values):
+                return None
+            value = values[index]
+            cell = cells[index]
+            if value is None and cell.data_type == "f":
+                if show_formula:
+                    return cell.value if isinstance(cell.value, str) else "(Uncached formula)"
+                raise ValueError(
+                    f"Formula in worksheet {sheet.title!r}, cell {cell.coordinate}, has no cached result. "
+                    "Recalculate and save the workbook, then retry."
+                )
+            return value
+
+        with (
+            closing(sheet.iter_rows(min_row=1, values_only=True)) as values,
+            closing(formula_sheet.iter_rows(min_row=1)) as formula_rows,
+        ):
+            rows = zip(values, formula_rows, strict=True)
+            for row, cells in rows:
+                if cancelled():
+                    return
+                header = [cell_value(row, cells, index) for index in range(len(row))]
+                if any(value is not None for value in header):
+                    break
+            else:
+                if validate_columns is not None:
+                    validate_columns([])
+                return
+
+            columns = deduplicate_headers(header)
             if validate_columns is not None:
-                validate_columns([])
-            return
-        columns = deduplicate_headers(header)
-        if validate_columns is not None:
-            validate_columns(columns)
-        selected = columns if included_cols is None else included_cols
-        positions = {column: index for index, column in enumerate(columns)}
-        indexes = [positions.get(column) for column in selected]
-        if row_limit is None and all(index is None for index in indexes):
-            return
+                validate_columns(columns)
+            selected = columns if included_cols is None else included_cols
+            positions = {column: index for index, column in enumerate(columns)}
+            indexes = [positions.get(column) for column in selected]
+            if row_limit is None and all(index is None for index in indexes):
+                return
 
-        def project(row):
-            return [row[index] if index is not None and index < len(row) else None for index in indexes]
-
-        records = islice(map(project, rows), row_limit)
-        found_rows = False
-        while not cancelled():
-            batch = list(islice(records, batch_size))
-            if not batch:
-                if not found_rows and included_cols is None:
-                    yield pd.DataFrame(columns=selected)
-                break
-            found_rows = True
-            yield pd.DataFrame(batch, columns=selected, dtype=object)
-    finally:
-        workbook.close()
+            records = islice(
+                ([cell_value(row, cells, index, show_formula=preview) for index in indexes] for row, cells in rows),
+                row_limit,
+            )
+            found_rows = False
+            while not cancelled():
+                batch = list(islice(records, batch_size))
+                if not batch:
+                    if not found_rows and included_cols is None:
+                        yield pd.DataFrame(columns=selected)
+                    break
+                found_rows = True
+                yield pd.DataFrame(batch, columns=selected, dtype=object)

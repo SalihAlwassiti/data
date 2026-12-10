@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
+from fractions import Fraction
 import gzip
 import math
 from pathlib import Path
@@ -9,7 +11,8 @@ import threading
 import duckdb
 
 from data_cleaning_tool.duckdb_queries import (
-    classify_data_type, escape_duckdb_glob, is_numeric_category, quote_ident, quote_literal,
+    classify_data_type, csv_numeric_loss, csv_relation_sql, escape_duckdb_glob, infer_csv_schema,
+    is_numeric_category, quote_ident, quote_literal,
 )
 from csv_to_parquet_tool.csv_preview import detect_delimiter
 
@@ -158,22 +161,14 @@ def _csv_scan(con, path_sql, delimiter, header):
         settings.append(f"delim={quote_literal(delimiter)}")
     if header is not None:
         settings.append(f"header={'true' if header else 'false'}")
-    cursor = con.execute(f"SELECT * FROM sniff_csv({path_sql}, {', '.join(settings)})")
-    sniff = dict(zip((col[0] for col in cursor.description), cursor.fetchall()[0], strict=True))
+    sniff, sampled_types = infer_csv_schema(con, path_sql, settings)
     columns = tuple(Column(col["name"], col["type"]) for col in sniff["Columns"])
     if not columns:
         raise ValueError("The CSV file has no columns.")
 
-    quote = sniff["Quote"] if sniff["Quote"] not in (None, "(empty)") else '"'
-    escape = sniff["Escape"] if sniff["Escape"] not in (None, "(empty)") else quote
-    schema = ", ".join(f"{quote_literal(col.name)}: 'VARCHAR'" for col in columns)
-    relation = (
-        f"read_csv({path_sql}, auto_detect=false, strict_mode=true, skip=0, "
-        f"header={'true' if sniff['HasHeader'] else 'false'}, delim={quote_literal(sniff['Delimiter'])}, "
-        f"quote={quote_literal(quote)}, escape={quote_literal(escape)}, "
-        f"columns={{{schema}}}, allow_quoted_nulls=false, nullstr='')"
-    )
-    return relation, columns, sniff
+    schema = dict.fromkeys((col.name for col in columns), "VARCHAR")
+    relation = csv_relation_sql(path_sql, sniff, schema, allow_quoted_nulls=False)
+    return relation, columns, sniff, sampled_types
 
 
 def _csv_cast(column, sniff):
@@ -191,7 +186,7 @@ def _csv_cast(column, sniff):
 
 
 def _open_csv(con, path_sql, delimiter, header):
-    raw, inferred, sniff = _csv_scan(con, path_sql, delimiter, header)
+    raw, inferred, sniff, sampled_types = _csv_scan(con, path_sql, delimiter, header)
     tests = ["COUNT(*)"]
     casts = {}
     for column in inferred:
@@ -200,13 +195,12 @@ def _open_csv(con, path_sql, delimiter, header):
             cast = _csv_cast(column, sniff)
             casts[column.name] = cast
             invalid = f"({cast} IS NULL AND {name} IS NOT NULL AND {name} <> '')"
-            # Preserve identifiers with leading zeros even if a reader infers a number.
             if column.numeric:
-                invalid += f" OR regexp_matches(trim({name}), '^[+-]?0[0-9]+$')"
+                invalid += f" OR {csv_numeric_loss(name, column.category)}"
             tests.append(f"COUNT_IF({invalid})")
 
     row_count, *failures = con.execute(f"SELECT {', '.join(tests)} FROM {raw}").fetchall()[0]
-    rejected = tuple(name for name, count in zip(casts, failures, strict=True) if count)
+    rejected = {name for name, count in zip(casts, failures, strict=True) if count}
     effective = []
     projection = []
     for column in inferred:
@@ -217,7 +211,10 @@ def _open_csv(con, path_sql, delimiter, header):
         else:
             effective.append(Column(column.name, "VARCHAR"))
             projection.append(name)
-    return f"(SELECT {', '.join(projection)} FROM {raw})", tuple(effective), row_count, rejected
+            if sampled_types.get(column.name, "VARCHAR") != "VARCHAR":
+                rejected.add(column.name)
+    fallback_columns = tuple(col.name for col in effective if col.name in rejected)
+    return f"(SELECT {', '.join(projection)} FROM {raw})", tuple(effective), row_count, fallback_columns
 
 
 def open_source(con, source_path, delimiter_choice="Auto", header_choice="First row"):
@@ -246,6 +243,33 @@ def open_source(con, source_path, delimiter_choice="Auto", header_choice="First 
     return source
 
 
+def _integer_comparison(con, column, comparison, text):
+    name = quote_ident(column.name)
+    try:
+        value = Decimal(text)
+        if not value.is_finite():
+            raise InvalidOperation
+    except InvalidOperation as exc:
+        raise ValueError(f"{text!r} is not valid for {column.name} ({column.data_type}).") from exc
+
+    bound = value.to_integral_value(rounding=ROUND_FLOOR)
+    if value != bound:
+        if comparison in ("=", "<>"):
+            return ("FALSE" if comparison == "=" else f"{name} IS NOT NULL"), []
+        # On an integer domain, values below a fractional bound are at most its floor.
+        comparison = "<=" if comparison in ("<", "<=") else ">"
+
+    # Native integer types have at most 39 digits, even when the input uses scientific notation.
+    if bound.copy_abs() < 10**39:
+        parameter = str(int(bound))
+        if con.execute(f"SELECT TRY_CAST(? AS {column.data_type}) IS NOT NULL", [parameter]).fetchall()[0][0]:
+            return f"{name} {comparison} CAST(? AS {column.data_type})", [parameter]
+
+    # A bound outside the column's range sorts above or below every non-NULL value.
+    matches = comparison in (("<>", ">", ">=") if bound < 0 else ("<>", "<", "<="))
+    return (f"{name} IS NOT NULL" if matches else "FALSE"), []
+
+
 def _scoped_from(con, scope):
     scope.source.verify()
     predicates = []
@@ -272,6 +296,11 @@ def _scoped_from(con, scope):
         elif op in comparisons:
             if not column.scalar:
                 raise ValueError(f"{column.name} supports only NULL filters.")
+            if column.category == "integer":
+                predicate, values = _integer_comparison(con, column, comparisons[op], rule.value)
+                predicates.append(predicate)
+                params.extend(values)
+                continue
             if column.category != "text":
                 parsed = con.execute(f"SELECT TRY_CAST(? AS {column.data_type})", [rule.value]).fetchall()[0][0]
                 if parsed is None:
@@ -436,16 +465,18 @@ def distribution(con, scope, column_name, bins=20):
         if low == high:
             rows = ((low, high, valid),)
         else:
-            # Scaling before computing the span avoids overflowing on extreme finite doubles.
-            scale = max(abs(low), abs(high))
-            left, right = low / scale, high / scale
-            width = (right - left) / bins
-            counts = dict(con.execute(
-                f"SELECT greatest(0, least(?, CAST(floor((v / ? - ?) / ?) AS INTEGER))) AS bin, COUNT(*) "
-                f"FROM ({source}) WHERE v IS NOT NULL GROUP BY 1", [bins - 1, scale, left, width, *params],
-            ).fetchall())
-            edges = [low, *((left + (right - left) * index / bins) * scale for index in range(1, bins)), high]
-            rows = tuple((edges[index], edges[index + 1], counts.get(index, 0)) for index in range(bins))
+            left, span = Fraction(low), Fraction(high) - Fraction(low)
+            edges = [float(left + span * index / bins) for index in range(bins + 1)]
+            # DuckDB's histogram closes intervals on the right. Negating values and
+            # lower bounds gives the displayed intervals their inclusive left edges.
+            counts = con.execute(
+                f"SELECT histogram(-v, ?::DOUBLE[]) FROM ({source}) WHERE v IS NOT NULL",
+                [[-edge for edge in edges[:-1]], *params],
+            ).fetchall()[0][0]
+            rows = tuple(
+                (a, b, counts.get(-a, 0) if a < b or index == bins - 1 else 0)
+                for index, (a, b) in enumerate(zip(edges, edges[1:]))
+            )
     scope.source.verify()
     notes = (f"{count - valid:,} NULL or non-finite values excluded. The last interval includes its upper bound.",)
     return Analysis(

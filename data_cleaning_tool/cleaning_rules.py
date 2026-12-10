@@ -304,6 +304,16 @@ def null_mapping(column, duck_type, tokens, case_insensitive):
     return None
 
 
+def integer_mean(column):
+    # Dividing the sum into whole and fractional parts keeps the intermediate
+    # arithmetic within HUGEINT and preserves all 64-bit integers in the result.
+    total = f"sum({column}) OVER ()"
+    count = f"nullif(count({column}) OVER (), 0)"
+    whole = f"CAST(({total} // {count}) AS DECIMAL(38,18))"
+    fraction = f"(({total} % {count}) * 1000000000000000000) // {count}"
+    return f"{whole} + CAST(({fraction}) AS DECIMAL(38,0)) * 0.000000000000000001"
+
+
 def build_cleaning_plan(
     source_relation_sql, row_widget_refs, *, dedup_whole_rows, first_by, dedup_mode, null_values, case_insensitive
 ):
@@ -445,6 +455,11 @@ def build_cleaning_plan(
                 fallback = f"CAST({fn}({number}) FILTER (WHERE isfinite({number})) OVER () AS VARCHAR)"
             elif choice in ("Average", "Median") and not is_numeric_category(category):
                 raise ValueError(f"Column '{row['col']}': {choice} fill requires numeric values.")
+            elif choice == "Average" and category == "integer":
+                if types[col] in ("HUGEINT", "UHUGEINT"):
+                    fallback = f"TRY_CAST(avg({col}) OVER () AS {types[col]})"
+                else:
+                    fallback = integer_mean(col)
             else:
                 fallback = f"{fn}({col}) OVER ()"
             fills.append(f"{col} using {choice.lower()}")
