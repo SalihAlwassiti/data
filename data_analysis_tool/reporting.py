@@ -124,7 +124,7 @@ def make_section(result):
 
 def _render_section(section):
     result = section.analysis
-    filters = " and ".join(rule.description() for rule in result.scope.filters) or "All rows"
+    filters = result.scope.filter_description()
     head = "".join(f"<th scope='col'>{escape(name)}</th>" for name in result.table.headers)
     rows = "".join(
         "<tr>" + "".join(f"<td>{escape(display_value(value))}</td>" for value in row) + "</tr>"

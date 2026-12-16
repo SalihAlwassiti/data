@@ -13,6 +13,7 @@ from data_cleaning_tool.display_formatting import format_duration, format_previe
 from data_cleaning_tool.preview_table import PreviewGrid
 
 from . import analysis
+from .filter_order import FilterLogic, combine, map_filter_order, parse_filter_order, render_filter_order
 from .reporting import display_value, make_section, render_chart, write_report
 
 
@@ -73,7 +74,13 @@ DATASETS = [
     ("Delimited text", "*.csv *.tsv *.csv.gz *.tsv.gz"),
 ]
 TAB_NAMES = ("Data", "Profile", "Groups", "Distribution", "Correlation", "Report")
-NULL_OPERATORS = ("Is NULL", "Is not NULL", "Is empty")
+FILTER_PILL_BG = "#26262A"
+FILTER_PILL_BORDER = "#38383E"
+FILTER_PILL_HOVER = "#323238"
+FILTER_COLUMN_TEXT = "#F4F4F5"
+FILTER_OPERATOR_TEXT = "#A1A1AA"
+FILTER_VALUE_TEXT = "#FFFFFF"
+FILTER_FONT = ("Segoe UI", 12)
 
 
 def _configure_changed(widget, **options):
@@ -659,6 +666,732 @@ class ScrollableList(ctk.CTkFrame):
         ).pack(fill="x", padx=10, pady=12)
 
 
+class FilterPopup(tk.Toplevel):
+    def __init__(self, anchor, dismiss):
+        super().__init__(anchor.winfo_toplevel())
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(anchor.winfo_toplevel())
+        background = BG_CARD
+        if self.tk.call("tk", "windowingsystem") == "win32":
+            background = "#010203"
+            self.attributes("-transparentcolor", background)
+        self.configure(bg=background)
+        self.anchor = anchor
+        self.dismiss = dismiss
+        self.card = _create_card(self)
+        self.card.configure(bg_color=background)
+        self.card.pack(fill="both", expand=True)
+        self.content = tk.Frame(self.card, bg=BG_CARD)
+        self.content.pack(fill="both", expand=True, padx=7, pady=7)
+        self.bind("<FocusOut>", lambda _event: self.master.after_idle(self._check_focus))
+
+    def _show(self, focus_target):
+        self._fit()
+        self.deiconify()
+        self.lift()
+        focus_target.focus_force()
+
+    def _fit(self):
+        self.update_idletasks()
+        anchor = self.anchor
+        width = max(self.popup_width, anchor.winfo_width(), self.winfo_reqwidth())
+        height = self.winfo_reqheight()
+        x = min(anchor.winfo_rootx(), self.winfo_screenwidth() - width)
+        y = anchor.winfo_rooty() + anchor.winfo_height()
+        if y + height > self.winfo_screenheight():
+            y = anchor.winfo_rooty() - height
+        self.geometry(f"{width}x{height}{x:+d}{y:+d}")
+
+    def _check_focus(self):
+        if self.winfo_exists():
+            focus = self.focus_get()
+            if focus is None or focus.winfo_toplevel() is not self:
+                self.dismiss()
+
+
+class FilterPicker(FilterPopup):
+    MAX_ROWS = 9
+
+    def __init__(self, anchor, choices, choose, dismiss, *, searchable=False, selected=None, label=str):
+        super().__init__(anchor, dismiss)
+        self.labels = {choice: label(choice) for choice in choices}
+        self.choose = choose
+        self.query = tk.StringVar(self)
+        frame = self.content
+        if searchable:
+            ctk.CTkLabel(
+                frame, text="Search columns", font=FILTER_FONT, text_color=TEXT_SECONDARY, anchor="w",
+            ).pack(fill="x")
+            search = ctk.CTkEntry(
+                frame, textvariable=self.query, fg_color=BG_INPUT,
+                text_color=TEXT_PRIMARY, border_color=BORDER_INPUT, font=FILTER_FONT,
+            )
+            search.pack(fill="x", pady=(0, 5))
+            self.query.trace_add("write", self._search)
+
+        self.options = tk.Frame(frame, bg=BG_CARD)
+        self.options.pack(fill="both", expand=True)
+        self.items = tk.StringVar(self)
+        font_size = round(self.card._apply_widget_scaling(FILTER_FONT[1]))
+        self.font = tkfont.Font(root=self, family=FILTER_FONT[0], size=-font_size)
+        self.listbox = tk.Listbox(
+            self.options, listvariable=self.items, width=1, exportselection=False,
+            bg=BG_CARD, fg=TEXT_PRIMARY, selectbackground=BG_BUTTON_HOVER, selectforeground=TEXT_PRIMARY,
+            font=self.font, highlightthickness=0, borderwidth=0, activestyle="none",
+        )
+        self.listbox.pack(side="left", fill="both", expand=True)
+        self.scrollbar = _create_scrollbar(self.options, "vertical", self.listbox.yview)
+        self.listbox.configure(yscrollcommand=self.scrollbar.set)
+        self.popup_width = min(500, max(self.font.measure(label) for label in self.labels.values()) + 36)
+        self.listbox.bind("<ButtonRelease-1>", self._click)
+        focus_target = search if searchable else self.listbox
+        focus_target.bind("<Up>", lambda _event: self._move(-1))
+        focus_target.bind("<Down>", lambda _event: self._move(1))
+        self.bind("<Return>", self._accept)
+        self.bind("<Escape>", self._escape)
+        self._search()
+        if selected in self.matches:
+            self._select(self.matches.index(selected))
+
+        self._show(focus_target)
+
+    def _search(self, *_):
+        query = self.query.get().casefold()
+        self.matches = tuple(choice for choice, label in self.labels.items() if query in label.casefold())
+        self.items.set(tuple(self.labels[choice] for choice in self.matches) or ("No matching columns",))
+        self.listbox.configure(height=max(1, min(self.MAX_ROWS, len(self.matches))))
+        if len(self.matches) > self.MAX_ROWS:
+            self.scrollbar.pack(side="right", fill="y", padx=(4, 0))
+        else:
+            self.scrollbar.pack_forget()
+        if self.matches:
+            self._select(0)
+        if self.winfo_ismapped():
+            self._fit()
+
+    def _select(self, index):
+        self.listbox.selection_clear(0, "end")
+        self.listbox.selection_set(index)
+        self.listbox.activate(index)
+        self.listbox.see(index)
+
+    def _move(self, step):
+        if self.matches:
+            selected = self.listbox.curselection()
+            index = selected[0] if selected else 0
+            self._select(max(0, min(len(self.matches) - 1, index + step)))
+        return "break"
+
+    def _accept(self, _event):
+        selected = self.listbox.curselection()
+        if self.matches and selected:
+            self.choose(self.matches[selected[0]])
+        return "break"
+
+    def _click(self, event):
+        index = self.listbox.nearest(event.y)
+        box = self.listbox.bbox(index)
+        if box and box[1] <= event.y < box[1] + box[3]:
+            return self._accept(event)
+
+    def _escape(self, _event):
+        self.dismiss()
+        return "break"
+
+
+class TemporalPartsPicker(FilterPopup):
+    def __init__(self, anchor, choices, selected, dismiss, accept, cancel):
+        super().__init__(anchor, dismiss)
+        self.popup_width = 156
+        self.variables = {}
+        self.format = tk.StringVar(self)
+        for part in choices:
+            variable = self.variables[part] = tk.BooleanVar(self, value=part in selected)
+            variable.trace_add("write", self._update_format)
+            # Use a native checkbutton so Tab and Space work throughout the picker.
+            check = tk.Checkbutton(
+                self.content, text=part, variable=variable, anchor="w", highlightthickness=1,
+                font=(FILTER_FONT[0], -round(self.card._apply_widget_scaling(FILTER_FONT[1]))),
+                bg=BG_CARD, fg=TEXT_PRIMARY, activebackground=BG_BUTTON_HOVER,
+                activeforeground=TEXT_PRIMARY, selectcolor=BG_CARD,
+                highlightbackground=BG_CARD, highlightcolor=BORDER_INPUT, relief="flat",
+            )
+            check.pack(fill="x")
+        ctk.CTkLabel(self.content, textvariable=self.format, font=FILTER_FONT, text_color=TEXT_SECONDARY).pack(
+            fill="x", pady=(4, 2),
+        )
+        _create_button(self.content, "Done", accept, height=24).pack(fill="x")
+        self.bind("<Return>", lambda _event: accept())
+        self.bind("<Escape>", lambda _event: cancel())
+        self._update_format()
+        self._show(self.content.winfo_children()[0])
+
+    def selection(self):
+        return tuple(part for part, variable in self.variables.items() if variable.get())
+
+    def _update_format(self, *_):
+        self.format.set(analysis.temporal_format(self.selection()) or "Full value")
+
+
+class FilterPill(ctk.CTkFrame):
+    SEGMENT_HEIGHT = 30
+    VALUE_INSET = 5
+
+    def __init__(self, bar, column, number):
+        super().__init__(
+            bar.inner, fg_color=FILTER_PILL_BG, corner_radius=6, border_width=1,
+            border_color=FILTER_PILL_BORDER,
+        )
+        self.bar = bar
+        self.column = column
+        self.number = number
+        self.operator = analysis.filter_operators(column)[0]
+        self.parts = ()
+        self.values = []
+        self.value_chips = []
+        self.follow_latest_chip = False
+        self.chip_geometry = None
+        self.committed = None
+        self.value = tk.StringVar(self)
+        font_size = round(self._apply_widget_scaling(FILTER_FONT[1]))
+        self.text_font = tkfont.Font(root=self, family=FILTER_FONT[0], size=-font_size)
+        self.badge = ctk.CTkLabel(
+            self, text=str(number), width=22, height=self.SEGMENT_HEIGHT,
+            font=("Segoe UI", 10), text_color=FILTER_OPERATOR_TEXT,
+        )
+        self.badge.grid(row=0, column=1, padx=4, pady=3)
+        self._divider(2)
+        self.column_button = self._segment("", self.edit_column, FILTER_COLUMN_TEXT, 3)
+        add_hover_tip(self.column_button, lambda: f"{self.column.name} ({self.column.data_type})")
+        self._divider(4)
+        self.operator_button = self._segment("", self.edit_operator, FILTER_OPERATOR_TEXT, 5)
+        self._divider(6)
+        self.parts_button = self._segment("", lambda: bar.pick_parts(self), FILTER_OPERATOR_TEXT, 7)
+        add_hover_tip(self.parts_button, "Choose date or time parts")
+        self.parts_divider = self._divider(8)
+        self.value_area = tk.Frame(self, bg=FILTER_PILL_BG)
+        self.value_area.grid(row=0, column=9, sticky="ns", padx=self.VALUE_INSET, pady=3)
+        self.chip_canvas = tk.Canvas(
+            self.value_area, bg=FILTER_PILL_BG, highlightthickness=0, bd=0, xscrollincrement=1,
+        )
+        self.chip_canvas.bind("<Configure>", self._show_latest_chip)
+        self.chip_tray = tk.Frame(self.chip_canvas, bg=FILTER_PILL_BG)
+        self.chip_window = self.chip_canvas.create_window(0, 0, window=self.chip_tray, anchor="nw")
+        self.chip_arrows = (
+            _create_button(self.value_area, "‹", lambda: self.scroll_chips(-1), width=18, height=22),
+            _create_button(self.value_area, "›", lambda: self.scroll_chips(1), width=18, height=22),
+        )
+        self.entry = ctk.CTkEntry(
+            self.value_area, textvariable=self.value, width=24, height=self.SEGMENT_HEIGHT, font=FILTER_FONT, justify="center",
+            fg_color=FILTER_PILL_BG, text_color=FILTER_VALUE_TEXT, border_width=0, corner_radius=0,
+        )
+        self.entry.grid(row=0, column=3, sticky="ns")
+        self.value_divider = self._divider(10)
+        self.remove_button = self._segment("×", lambda: bar.remove(self), FILTER_OPERATOR_TEXT, 11)
+        self.grid_columnconfigure((0, 12), minsize=1)
+        self.entry.bind("<Return>", self.commit)
+        self.entry.bind("<KeyPress-comma>", self.commit_value)
+        self.entry.bind("<BackSpace>", self.backspace_value)
+        self.entry.bind("<Escape>", self.escape)
+        self.entry.bind("<FocusIn>", lambda _event: bar.begin_edit(self))
+        self.entry.bind("<FocusOut>", lambda _event: bar.after_idle(bar.finish_if_blurred, self))
+        self.entry.bind("<Enter>", lambda _event: self.entry.configure(fg_color=FILTER_PILL_HOVER))
+        self.entry.bind("<Leave>", lambda _event: self.entry.configure(fg_color=FILTER_PILL_BG))
+        self.bind("<Configure>", bar.queue_layout, add="+")
+        self.value.trace_add("write", self._value_changed)
+        self.refresh()
+
+    def _segment(self, text, command, color, column):
+        button = ctk.CTkButton(
+            self, text=text, command=command, font=FILTER_FONT, anchor="center",
+            width=28, height=self.SEGMENT_HEIGHT, border_spacing=5, corner_radius=0,
+            fg_color=FILTER_PILL_BG, hover_color=FILTER_PILL_HOVER,
+            text_color=color, text_color_disabled=TEXT_DISABLED_DIM,
+        )
+        button.grid(row=0, column=column, sticky="nsew", pady=3)
+        return button
+
+    def _divider(self, column):
+        divider = tk.Frame(self, width=1, bg=FILTER_PILL_BORDER)
+        divider.grid(row=0, column=column, sticky="ns", pady=1)
+        return divider
+
+    def _value_changed(self, *_):
+        self.value_width = self.text_font.measure(self.value.get())
+        self.bar.queue_layout()
+
+    def size_value(self, available_width):
+        segments = [self.column_button, self.operator_button, self.remove_button, self.badge]
+        if self.parts_button.winfo_manager():
+            segments.extend((self.parts_button, self.parts_divider))
+        segments_width = sum(segment.winfo_reqwidth() for segment in segments)
+        space = self._reverse_widget_scaling(available_width - segments_width - 23) - 2 * self.VALUE_INSET
+        text_width = self._reverse_widget_scaling(self.value_width) + 16
+        input_space = space / 2 if self.value_chips else space
+        input_width = max(24, round(min(input_space, text_width)))
+        _configure_changed(self.entry, width=input_width)
+        self.layout_values(round(self._apply_widget_scaling(space - input_width)))
+
+    @property
+    def unary(self):
+        return self.operator in analysis.UNARY_OPERATORS
+
+    @property
+    def multiple(self):
+        return self.operator in analysis.MEMBERSHIP_OPERATORS
+
+    def rule(self):
+        if self.unary:
+            return analysis.Filter(self.column.name, self.operator)
+        if self.multiple:
+            if self.values:
+                return analysis.Filter(self.column.name, self.operator, values=tuple(self.values))
+            return None
+        if self.value.get():
+            return analysis.Filter(self.column.name, self.operator, self.value.get(), self.parts)
+        return None
+
+    def refresh(self):
+        name = self.column.name
+        column_label = f"{name[:19]}…" if len(name) > 20 else name
+        for button, label in (
+            (self.column_button, column_label), (self.operator_button, self.operator_label(self.operator)),
+            (self.parts_button, analysis.temporal_format(self.parts) or "Full value"),
+        ):
+            width = round(self._reverse_widget_scaling(self.text_font.measure(label))) + 22
+            button.configure(text=label, width=width)
+        if self.unary:
+            self.value_area.grid_remove()
+            self.value_divider.grid_remove()
+        else:
+            self.value_area.grid()
+            self.value_divider.grid()
+        if self.column.temporal_parts and not self.unary:
+            self.parts_button.grid()
+            self.parts_divider.grid()
+        else:
+            self.parts_button.grid_remove()
+            self.parts_divider.grid_remove()
+        self._value_changed()
+
+    def operator_label(self, operator):
+        symbol = analysis.COMPARISONS.get(operator)
+        return f"{operator} ({symbol})" if self.column.numeric and symbol else operator
+
+    def set_editing(self, editing):
+        self.configure(border_color=BORDER_INPUT if editing else FILTER_PILL_BORDER)
+
+    def set_enabled(self, enabled):
+        state = "normal" if enabled else "disabled"
+        for control in (
+            self.column_button, self.operator_button, self.parts_button, self.remove_button, self.entry, *self.value_chips,
+        ):
+            _configure_changed(control, state=state)
+
+    def focus_value(self):
+        if self.unary:
+            self.bar.finish_edit(self)
+            self.bar.winfo_toplevel().focus_force()
+        else:
+            self.entry.focus_force()
+
+    def edit_column(self):
+        self.bar.pick(self.column_button, self.set_column, pill=self)
+
+    def edit_operator(self):
+        self.bar.pick(self.operator_button, self.set_operator, pill=self, operators=True)
+
+    def set_column(self, column):
+        compatible = column.category == self.column.category or (column.numeric and self.column.numeric)
+        self.column = column
+        operators = analysis.filter_operators(column)
+        if not compatible or self.operator not in operators:
+            self.operator = operators[0]
+        parts = tuple(part for part in self.parts if part in column.temporal_parts)
+        if not compatible or parts != self.parts:
+            self.value.set("")
+            self.clear_values()
+        self.parts = parts
+        self.refresh()
+        self.focus_value()
+
+    def set_operator(self, operator):
+        multiple = operator in analysis.MEMBERSHIP_OPERATORS
+        if self.multiple != multiple:
+            self.clear_values()
+            self.value.set("")
+        self.operator = operator
+        self.refresh()
+        if multiple:
+            self.bar.update_rule(self)
+        self.focus_value()
+
+    def set_parts(self, parts):
+        if parts != self.parts:
+            self.parts = parts
+            self.value.set("")
+            self.refresh()
+
+    def commit(self, _event):
+        if self.multiple:
+            return self.commit_value(_event)
+        self.bar.finish_edit(self, retry=True)
+        self.bar.winfo_toplevel().focus_set()
+        return "break"
+
+    def commit_value(self, _event):
+        if self.multiple:
+            self.collect_value()
+            self.bar.update_rule(self, retry=True)
+            return "break"
+
+    def collect_value(self):
+        value = self.value.get()
+        if not value:
+            return
+        self.value.set("")
+        if value in self.values:
+            return
+        label = f"{value[:24]}…" if len(value) > 25 else value
+        chip = _create_button(self.chip_tray, f"{label}  ×", lambda: self.remove_value(value), width=36, height=22)
+        add_hover_tip(chip, lambda: f"Remove {value!r}")
+        chip.pack(side="left", padx=(0, 4))
+        self.value_chips.append(chip)
+        self.values.append(value)
+        self.follow_latest_chip = True
+        self.bar.queue_layout()
+
+    def remove_value(self, value):
+        index = self.values.index(value)
+        self.values.pop(index)
+        self.value_chips.pop(index).destroy()
+        self.bar.queue_layout()
+        self.bar.update_rule(self)
+
+    def clear_values(self):
+        for chip in self.value_chips:
+            chip.destroy()
+        self.values.clear()
+        self.value_chips.clear()
+
+    def backspace_value(self, _event):
+        if self.multiple and self.values and not self.value.get():
+            self.remove_value(self.values[-1])
+            return "break"
+
+    def layout_values(self, available_width):
+        if not self.value_chips:
+            self.chip_canvas.grid_remove()
+            for arrow in self.chip_arrows:
+                arrow.grid_remove()
+            self.chip_geometry = None
+            return
+        content_width = sum(chip.winfo_reqwidth() + 4 for chip in self.value_chips)
+        height = round(self._apply_widget_scaling(self.SEGMENT_HEIGHT))
+        overflow = content_width > available_width
+        for arrow, column in zip(self.chip_arrows, (0, 2)):
+            if overflow:
+                arrow.grid(row=0, column=column)
+            else:
+                arrow.grid_remove()
+        arrow_width = sum(arrow.winfo_reqwidth() for arrow in self.chip_arrows) if overflow else 0
+        width = max(1, min(content_width, available_width - arrow_width))
+        geometry = (width, content_width, height)
+        if geometry != self.chip_geometry:
+            self.chip_geometry = geometry
+            self.chip_canvas.configure(width=width, height=height, scrollregion=(0, 0, content_width, height))
+            self.chip_canvas.itemconfigure(self.chip_window, width=content_width, height=height)
+            if self.follow_latest_chip:
+                self.bar.after_idle(self._show_latest_chip)
+        self.chip_canvas.grid(row=0, column=1)
+
+    def _show_latest_chip(self, _event=None):
+        if self.follow_latest_chip and self.chip_canvas.winfo_exists():
+            self.chip_canvas.xview_moveto(1)
+
+    def scroll_chips(self, direction):
+        self.follow_latest_chip = False
+        self.chip_canvas.xview_scroll(direction * max(24, self.chip_canvas.winfo_width() // 2), "units")
+
+    def escape(self, _event):
+        self.bar.winfo_toplevel().focus_set()
+        return "break"
+
+
+class FilterOrderDialog(ctk.CTkToplevel):
+    EXAMPLE = "(1 AND 5 AND 3) OR (2 OR 4) AND 6"
+
+    def __init__(self, master, current, apply):
+        super().__init__(master)
+        self.withdraw()
+        self.title("Filter order")
+        self.minsize(440, 0)
+        self.configure(fg_color=BG_WINDOW)
+        self.transient(master)
+        ctk.CTkLabel(
+            self, text="Use pill IDs, AND, OR, and parentheses. Clear for default.",
+            anchor="w", text_color=TEXT_PRIMARY,
+        ).pack(fill="x", padx=16, pady=(12, 6))
+        self.entry = ctk.CTkEntry(
+            self, placeholder_text=self.EXAMPLE, placeholder_text_color=TEXT_MUTED,
+            font=("Consolas", 13), fg_color=BG_INPUT, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+        )
+        self.entry.pack(fill="x", padx=16)
+        if current:
+            self.entry.insert(0, current)
+        ctk.CTkLabel(
+            self, text=f"Example: {self.EXAMPLE}", font=("Consolas", 11), anchor="w", text_color=TEXT_MUTED,
+        ).pack(fill="x", padx=16)
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(fill="x", padx=16, pady=(8, 12))
+        self.error = ctk.CTkLabel(self, text="", anchor="w", justify="left", wraplength=400, text_color=STATUS_ERR)
+
+        def submit(_event=None):
+            try:
+                apply(self.entry.get())
+            except ValueError as exc:
+                self.error.configure(text=str(exc))
+                self.error.pack(before=footer, fill="x", padx=16)
+                self._fit_height()
+            else:
+                self.destroy()
+            return "break"
+
+        _create_button(footer, "Apply", submit, width=84, primary=True).pack(side="right")
+        _create_button(footer, "Cancel", self.destroy, width=84).pack(side="right", padx=(0, 6))
+        self.bind("<Return>", submit)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.bind("<Map>", self._focus_editor, add="+")
+        self._fit_height(width=440)
+        self.deiconify()
+
+    def _fit_height(self, width=None):
+        self.update_idletasks()
+        width = width or round(self._reverse_window_scaling(self.winfo_width()))
+        height = round(self._reverse_window_scaling(self.winfo_reqheight()))
+        self.geometry(f"{width}x{height}")
+
+    def _focus_editor(self, event):
+        if event.widget is self:
+            self.grab_set()
+            self.master.after_idle(lambda: self.entry.focus_force() if self.winfo_exists() else None)
+
+
+class FilterBar(ScrollableList):
+    def __init__(self, master, on_change):
+        super().__init__(master, height=76)
+        self.on_change = on_change
+        self.columns = {}
+        self.pills = []
+        self.next_number = 1
+        self.order = None
+        self.picker = None
+        self.picker_pill = None
+        self.editing_pill = None
+        self.layout_job = None
+        self.inner.bind("<Configure>", self.queue_layout, add="+")
+        self.winfo_toplevel().bind("<Button-1>", self._outside_click, add="+")
+
+    def set_columns(self, columns):
+        self.dismiss_picker(cleanup=False)
+        self.editing_pill = None
+        for pill in self.pills:
+            pill.destroy()
+        self.pills.clear()
+        self.next_number = 1
+        self.order = None
+        self.columns = {column.name: column for column in columns}
+        self.queue_layout()
+
+    def set_enabled(self, enabled):
+        if not enabled:
+            self.dismiss_picker()
+        for pill in self.pills:
+            pill.set_enabled(enabled)
+
+    def pick_filter(self, anchor):
+        self.pick(anchor, self.add)
+
+    def default_order(self):
+        return combine("AND", (pill.number for pill in self.pills))
+
+    def display_order(self):
+        return render_filter_order(self.default_order() if self.order is None else self.order)
+
+    def set_order(self, text):
+        parsed = parse_filter_order(text, (pill.number for pill in self.pills))
+        self.order = None if parsed == self.default_order() else parsed
+        self.on_change()
+
+    def pick(self, anchor, choose, *, pill=None, operators=False):
+        self.dismiss_picker(cleanup=isinstance(self.picker, TemporalPartsPicker))
+        if pill is not None:
+            self.begin_edit(pill)
+        self.picker_pill = pill
+        choices = analysis.filter_operators(pill.column) if operators else tuple(self.columns)
+
+        def selected(choice):
+            self.dismiss_picker(cleanup=False)
+            choose(choice if operators else self.columns[choice])
+
+        self.picker = FilterPicker(
+            anchor, choices, selected, self.dismiss_picker, searchable=not operators,
+            selected=(pill.operator if operators else pill.column.name) if pill else None,
+            label=pill.operator_label if operators else str,
+        )
+
+    def pick_parts(self, pill):
+        self.dismiss_picker(cleanup=isinstance(self.picker, TemporalPartsPicker))
+        self.begin_edit(pill)
+        self.picker_pill = pill
+
+        def cancel():
+            self.dismiss_picker(cleanup=False)
+            pill.focus_value()
+
+        self.picker = TemporalPartsPicker(
+            pill.parts_button, pill.column.temporal_parts, pill.parts, self.dismiss_picker,
+            lambda: self.dismiss_picker(focus_value=True), cancel,
+        )
+
+    def dismiss_picker(self, *, cleanup=True, focus_value=False):
+        if self.picker is not None:
+            picker, pill = self.picker, self.picker_pill
+            self.picker = self.picker_pill = None
+            parts = picker.selection() if cleanup and isinstance(picker, TemporalPartsPicker) else None
+            picker.destroy()
+            if parts is not None:
+                pill.set_parts(parts)
+                if focus_value:
+                    pill.focus_value()
+                elif pill.rule() is not None:
+                    self.finish_edit(pill)
+                else:
+                    self.editing_pill = None
+                    pill.set_editing(False)
+            elif cleanup and pill is not None:
+                self.finish_edit(pill)
+
+    def add(self, column):
+        pill = FilterPill(self, column, self.next_number)
+        self.next_number += 1
+        self.pills.append(pill)
+        if self.order is not None:
+            self.order = combine("AND", (self.order, pill.number))
+        self.queue_layout()
+        self.after_idle(self._focus_new, pill)
+
+    def _focus_new(self, pill):
+        if pill in self.pills:
+            self.reveal(pill)
+            pill.focus_value()
+
+    def reveal(self, widget):
+        self.update_idletasks()
+        top = self.canvas.canvasy(0)
+        viewport = self.canvas.winfo_height()
+        start = widget.winfo_rooty() - self.inner.winfo_rooty()
+        end = start + widget.winfo_height()
+        content_height = max(1, self.inner.winfo_height())
+        if start < top:
+            self.canvas.yview_moveto(start / content_height)
+        elif end > top + viewport:
+            self.canvas.yview_moveto((end - viewport + 12) / content_height)
+        self.update_idletasks()
+
+    def remove(self, pill):
+        if self.picker_pill is pill:
+            self.dismiss_picker(cleanup=False)
+        if self.editing_pill is pill:
+            self.editing_pill = None
+        self.pills.remove(pill)
+        if self.order is not None:
+            remaining = {item.number: item.number for item in self.pills}
+            self.order = map_filter_order(self.order, remaining) or FilterLogic("AND", ())
+        pill.destroy()
+        self.queue_layout()
+        if pill.committed is not None:
+            self.on_change()
+
+    def scope(self, source):
+        pills = [pill for pill in self.pills if pill.committed is not None]
+        filters = tuple(pill.committed for pill in pills)
+        if self.order is None:
+            return analysis.Scope(source, filters)
+        positions = {pill.number: index for index, pill in enumerate(pills, start=1)}
+        order = map_filter_order(self.order, positions)
+        return analysis.Scope(source, filters, order or FilterLogic("AND", ()))
+
+    def begin_edit(self, pill):
+        if pill is self.editing_pill:
+            return
+        if self.editing_pill is not None:
+            self.finish_edit(self.editing_pill)
+        self.editing_pill = pill
+        pill.set_editing(True)
+
+    def finish_edit(self, pill, *, retry=False):
+        if pill not in self.pills:
+            return
+        if self.editing_pill is pill:
+            self.editing_pill = None
+        if pill.multiple:
+            pill.collect_value()
+        if not pill.multiple and pill.rule() is None:
+            self.remove(pill)
+        else:
+            pill.set_editing(False)
+            self.update_rule(pill, retry=retry)
+
+    def update_rule(self, pill, *, retry=False):
+        rule = pill.rule()
+        if rule != pill.committed or retry:
+            pill.committed = rule
+            self.on_change()
+
+    def finish_if_blurred(self, pill):
+        if self.editing_pill is not pill or self.picker_pill is pill:
+            return
+        focus = str(self.focus_get())
+        if focus.startswith(f"{pill.entry}."):
+            return
+        self.finish_edit(pill)
+
+    def _outside_click(self, event):
+        widget = str(event.widget)
+        if self.picker is not None and not widget.startswith(f"{self.picker.anchor}."):
+            self.dismiss_picker(cleanup=isinstance(self.picker, TemporalPartsPicker))
+        pill = self.editing_pill
+        if pill is not None and not widget.startswith(f"{pill}."):
+            self.finish_edit(pill)
+            if str(self.focus_get()).startswith(f"{pill.entry}."):
+                self.winfo_toplevel().focus_set()
+
+    def queue_layout(self, _event=None):
+        if self.layout_job is None:
+            self.layout_job = self.after_idle(self._layout)
+
+    def _layout(self):
+        self.layout_job = None
+        width = self.inner.winfo_width()
+        x = y = 4
+        row_height = 0
+        room = width - 8
+        for pill in self.pills:
+            if not pill.unary:
+                pill.size_value(room)
+            pill_width = pill.winfo_reqwidth()
+            if x > 4 and x + pill_width + 4 > width:
+                x, y, row_height = 4, y + row_height + 6, 0
+            tk.Place.place_configure(pill, x=x, y=y)
+            x += pill_width + 6
+            row_height = max(row_height, pill.winfo_reqheight())
+        height = y + row_height + 4
+        self.inner.configure(height=height)
+        self.canvas.configure(scrollregion=(0, 0, width, height))
+
+
 class AnalysisPage:
     """Card-based analysis tab matching data_cleaning_tool's split-pane feel."""
 
@@ -777,7 +1510,9 @@ class AnalysisApp:
         self.source = None
         self.scope = None
         self.scope_rows = 0
-        self.drafts = []
+        self.filter_after = None
+        self.previewing_filters = False
+        self.filter_error = ""
         self.sections = []
         self.selected_section = None
         self.active = None
@@ -920,6 +1655,11 @@ class AnalysisApp:
         self.update_controls()
 
     def select_tab(self, name):
+        if name != "Data" and self.current_tab == "Data":
+            self.filter_bar.dismiss_picker()
+            if self.filter_bar.editing_pill is not None:
+                self.filter_bar.finish_edit(self.filter_bar.editing_pill)
+                self.root.focus_set()
         self.current_tab = name
         self.tab_frames[name].tkraise()
         for tab_name, button in self.tab_buttons.items():
@@ -989,49 +1729,17 @@ class AnalysisApp:
         self.filter_status = ctk.CTkLabel(
             header, text="All rows included", font=("Segoe UI", 11), text_color=TEXT_SECONDARY, anchor="w",
         )
-        self.filter_status.pack(side="left", padx=(10, 0), fill="x", expand=True)
-
-        self.apply_filters_btn = self.button(
-            header, "Apply Filters", self.apply_filters, width=108, height=26,
-            primary=True, side="right", padx=(8, 0),
+        self.filter_bar = FilterBar(filter_card, self.filters_changed)
+        self.add_filter_button = _create_button(
+            header, "+ Filter", self.pick_filter_column, width=84, height=26, primary=True, state="disabled",
         )
-        self.clear_filters_btn = self.button(
-            header, "Clear Filters", self.clear_filters, width=96, height=26,
-            side="right", padx=(0, 0),
+        self.add_filter_button.pack(side="left", padx=(10, 0))
+        self.filter_order_button = _create_button(
+            header, "Filter order", self.open_filter_order, width=94, height=26, state="disabled",
         )
-
-        builder = ctk.CTkFrame(filter_card, fg_color="transparent")
-        builder.pack(fill="x", padx=12, pady=(0, 8))
-        self.filter_column = self.select(builder, "Column:", width=190)
-        self.filter_operator = self.select(
-            builder, "Condition:", analysis.OPERATORS, width=148,
-            command=lambda _choice: self.update_controls(),
-        )
-        ctk.CTkLabel(
-            builder, text="Value:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY,
-        ).pack(side="left", padx=(0, 6))
-        self.filter_value = ctk.CTkEntry(
-            builder,
-            width=200,
-            height=26,
-            corner_radius=6,
-            border_width=1,
-            font=("Consolas", 11),
-            fg_color=BG_DISABLED,
-            border_color=BORDER_DISABLED,
-            text_color=TEXT_MUTED,
-            placeholder_text="Filter value...",
-            placeholder_text_color=TEXT_MUTED,
-            state="disabled",
-        )
-        self.filter_value.pack(side="left", padx=(0, 10))
-        self.filter_value.bind("<Return>", lambda _event: self.add_filter())
-        self.actions.append((self.filter_value, "entry", "filter_value", False))
-        self.button(builder, "+ Add Filter", self.add_filter, width=98, height=26, bold=True)
-
-        self.filter_list = ScrollableList(filter_card, height=96)
-        self.filter_list.pack(fill="both", expand=True, padx=12, pady=(0, 10))
-        self.filter_list.set_empty("No filters added. Dataset analyses run on all rows until filters are added and applied.")
+        self.filter_order_button.pack(side="left", padx=(6, 0))
+        self.filter_status.pack(side="left", padx=(10, 8), fill="x", expand=True)
+        self.filter_bar.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
         # Bottom Pane: Data Preview Card
         preview_card = _create_card(paned)
@@ -1244,7 +1952,8 @@ class AnalysisApp:
         self.notes.configure(state="disabled")
 
     def update_controls(self):
-        busy = self.active is not None
+        working = self.active is not None
+        busy = working or self.filter_after is not None
         columns = self.source.columns if self.source else ()
         numeric = sum(col.numeric for col in columns)
         method = self.method.get()
@@ -1262,7 +1971,6 @@ class AnalysisApp:
             "pair": numeric > 1,
             "report": bool(self.sections),
             "report_selection": has_selection,
-            "filter_value": bool(columns) and self.filter_operator.get() not in NULL_OPERATORS,
         }
         for control, kind, requirement, primary in self.actions:
             state = "normal" if available[requirement] and not busy else "disabled"
@@ -1288,7 +1996,13 @@ class AnalysisApp:
             _configure_changed(page.add, text="In Report ✓" if already_added else "Add to Report")
             _set_button_state(page.add, state, active=already_added)
 
-        _set_cancel_state(self.cancel_button, busy and not self.active.cancelled.is_set())
+        filter_enabled = bool(columns) and (
+            not working or (self.previewing_filters and not self.active.cancelled.is_set())
+        )
+        _set_button_state(self.add_filter_button, "normal" if filter_enabled else "disabled", primary=True)
+        _set_button_state(self.filter_order_button, "normal" if filter_enabled else "disabled")
+        self.filter_bar.set_enabled(filter_enabled)
+        _set_cancel_state(self.cancel_button, working and not self.active.cancelled.is_set())
         self._update_nav_badges()
 
     def _update_nav_badges(self):
@@ -1296,8 +2010,8 @@ class AnalysisApp:
         _configure_changed(self.tab_buttons["Report"], text=report_label)
         if self.scope is None:
             _configure_changed(self.scope_pill, text="No dataset loaded", text_color=TEXT_MUTED)
-        elif self.scope.filters:
-            count = len(self.scope.filters)
+        elif self.scope.active_filters:
+            count = len(self.scope.active_filters)
             _configure_changed(
                 self.scope_pill,
                 text=f"Scope: {self.scope_rows:,} rows ({count} filter{'s' if count != 1 else ''})",
@@ -1310,7 +2024,7 @@ class AnalysisApp:
                 text_color=TEXT_SECONDARY,
             )
 
-    def _start(self, label, work, on_success, *, database=True):
+    def _start(self, label, work, on_success, *, database=True, on_failure=None):
         if self.active is not None:
             return
         started = perf_counter()
@@ -1348,9 +2062,12 @@ class AnalysisApp:
                 return
             self.progress_bar.stop()
             self.progress_bar.configure(mode="determinate")
-            if not succeeded:
+            cancelled = operation.cancelled.is_set()
+            if not succeeded or (on_failure is not None and cancelled):
                 self.progress_bar.set(0.0)
-                if operation.cancelled.is_set():
+                if on_failure is not None:
+                    on_failure(value, cancelled)
+                elif cancelled:
                     self.status.configure(text="Operation cancelled.", text_color=TEXT_SECONDARY)
                 else:
                     self.status.configure(text=f"Operation failed: {value}", text_color=STATUS_ERR)
@@ -1365,6 +2082,8 @@ class AnalysisApp:
 
     def cancel(self):
         if self.active is not None:
+            if self.previewing_filters:
+                self._cancel_filter_timer()
             self.active.cancel()
             self.status.configure(text="Cancelling operation...", text_color=STATUS_ERR)
             self.update_controls()
@@ -1396,6 +2115,8 @@ class AnalysisApp:
             self.reload_source()
 
     def open_path(self, path):
+        if self.filter_after is not None:
+            return
         delimiter, header = self.delimiter.get(), self.header_choice.get()
 
         def load(con):
@@ -1417,7 +2138,8 @@ class AnalysisApp:
         scope, result = payload
         different_source = self.source != scope.source
         self.source = scope.source
-        self.drafts.clear()
+        self.filter_error = ""
+        self.filter_bar.set_columns(self.source.columns)
         if different_source:
             self.sections.clear()
             self.selected_section = None
@@ -1433,7 +2155,6 @@ class AnalysisApp:
             text=f"{self.source.path.name}  ({self.source.row_count:,} total rows, {len(columns):,} cols)",
             text_color=TEXT_PRIMARY,
         )
-        self._fill(self.filter_column, (col.name for col in columns))
         self._fill(self.group, (col.name for col in columns if col.scalar))
         numeric = tuple(col.name for col in columns if col.numeric)
         self._fill(self.method, analysis.METHODS if numeric else analysis.METHODS[:2], retain=True)
@@ -1464,113 +2185,94 @@ class AnalysisApp:
         self.data_grid.show(table, column_types=col_types, fallback_columns=scope.source.fallback_columns)
         for page in self.pages:
             page.clear()
-        self._render_filters()
-
-    def _render_filters(self):
-        self.filter_list.clear()
-        pending_edits = self.scope is not None and tuple(self.drafts) != self.scope.filters
-        if not self.drafts:
-            self.filter_list.set_empty(
-                "No filters added. Dataset analyses run on all rows until filters are added and applied."
-            )
-        else:
-            for index, rule in enumerate(self.drafts):
-                row_frame = ctk.CTkFrame(
-                    self.filter_list.inner,
-                    fg_color=ACTIVE_RULE_BG if pending_edits else BG_CARD,
-                    border_width=1,
-                    border_color=ACTIVE_RULE_BORDER if pending_edits else BORDER_SUBTLE,
-                    corner_radius=6,
-                )
-                row_frame.pack(fill="x", padx=6, pady=(4 if index == 0 else 2, 4 if index == len(self.drafts) - 1 else 2))
-
-                ctk.CTkLabel(
-                    row_frame,
-                    text="WHERE" if index == 0 else "AND",
-                    width=48,
-                    font=("Consolas", 10, "bold"),
-                    text_color=TEXT_SECTION,
-                    anchor="w",
-                ).pack(side="left", padx=(10, 6), pady=4)
-
-                ctk.CTkLabel(
-                    row_frame,
-                    text=rule.description(),
-                    font=("Consolas", 11),
-                    text_color=TEXT_PRIMARY,
-                    anchor="w",
-                ).pack(side="left", fill="x", expand=True, pady=4)
-
-                ctk.CTkLabel(
-                    row_frame,
-                    text="Pending" if pending_edits else "Applied",
-                    font=("Segoe UI", 10, "bold"),
-                    text_color=STATUS_INFO if pending_edits else STATUS_OK,
-                ).pack(side="left", padx=(8, 10))
-
-                remove_btn = _create_button(
-                    row_frame, "Remove", lambda idx=index: self.remove_filter(idx),
-                    width=68, height=22,
-                )
-                remove_btn.pack(side="right", padx=(0, 8), pady=4)
-
-        if self.scope is not None:
-            shown = min(self.scope_rows, analysis.PREVIEW_LIMIT)
-            applied = len(self.scope.filters)
-            self.data_caption.configure(
-                text=f"Showing first {shown:,} of {self.scope_rows:,} rows   |   Applied filters: {applied}",
-                text_color=TEXT_PRIMARY,
-            )
-            if pending_edits:
-                self.filter_status.configure(
-                    text=f"{len(self.drafts)} draft filter(s) — click Apply Filters to update scope",
-                    text_color=STATUS_INFO,
-                )
-            elif applied:
-                self.filter_status.configure(
-                    text=f"{applied} filter{'s' if applied != 1 else ''} active ({self.scope_rows:,} matching rows)",
-                    text_color=STATUS_OK,
-                )
-            else:
-                self.filter_status.configure(text="All rows included", text_color=TEXT_SECONDARY)
-
-    def add_filter(self):
-        if self.source is None or self.active is not None:
-            return
-        op = self.filter_operator.get()
-        rule = analysis.Filter(
-            self.filter_column.get(),
-            op,
-            "" if op in NULL_OPERATORS else self.filter_value.get(),
+        applied = len(scope.active_filters)
+        shown = min(self.scope_rows, analysis.PREVIEW_LIMIT)
+        self.data_caption.configure(
+            text=f"Showing first {shown:,} of {self.scope_rows:,} rows   |   Applied filters: {applied}",
+            text_color=TEXT_PRIMARY,
         )
-        self.drafts.append(rule)
-        self._render_filters()
+        self._refresh_filter_status()
 
-    def remove_filter(self, index):
-        if self.active is not None or not (0 <= index < len(self.drafts)):
+    def _refresh_filter_status(self):
+        if self.scope is None:
             return
-        self.drafts.pop(index)
-        self._render_filters()
+        applied = len(self.scope.active_filters)
+        if self.filter_error:
+            text, color = self.filter_error, STATUS_ERR
+        elif self.filter_after is not None or self.previewing_filters:
+            text, color = "Updating filters?", STATUS_INFO
+        elif applied:
+            text = f"{applied} active ({self.scope_rows:,} matching rows)"
+            color = STATUS_OK
+        else:
+            text, color = "All rows included", TEXT_SECONDARY
+        _configure_changed(self.filter_status, text=text, text_color=color)
 
-    def clear_filters(self):
-        if not self.drafts:
+    def pick_filter_column(self):
+        self.filter_bar.pick_filter(self.add_filter_button)
+
+    def open_filter_order(self):
+        self.filter_bar.dismiss_picker()
+        if self.filter_bar.editing_pill is not None:
+            self.filter_bar.finish_edit(self.filter_bar.editing_pill)
+        FilterOrderDialog(self.root, self.filter_bar.display_order(), self.filter_bar.set_order)
+
+    def _cancel_filter_timer(self):
+        if self.filter_after is not None:
+            self.root.after_cancel(self.filter_after)
+            self.filter_after = None
+
+    def filters_changed(self):
+        was_pending = self.filter_after is not None
+        had_error = bool(self.filter_error)
+        self._cancel_filter_timer()
+        self.filter_error = ""
+        if self.filter_bar.scope(self.source) != self.scope:
+            self.filter_after = self.root.after_idle(self._flush_filters)
+        elif had_error and not self.previewing_filters:
+            self.status.configure(text="Filters up to date.", text_color=TEXT_SECONDARY)
+        self._refresh_filter_status()
+        if was_pending != (self.filter_after is not None):
+            self.update_controls()
+
+    def _flush_filters(self):
+        self.filter_after = None
+        if self.active is not None:
             return
-        self.drafts.clear()
-        self._render_filters()
-
-    def apply_filters(self):
-        if self.source is None:
+        scope = self.filter_bar.scope(self.source)
+        if scope == self.scope:
+            self._refresh_filter_status()
+            self.update_controls()
             return
-        scope = analysis.Scope(self.source, tuple(self.drafts))
 
-        def show(result, elapsed):
-            self._show_scope(scope, result)
-            self.status.configure(
-                text=f"{self.scope_rows:,} rows match the applied filters ({format_duration(elapsed)}).",
-                text_color=STATUS_OK,
-            )
+        def finish(result=None, error=None, cancelled=False):
+            self.previewing_filters = False
+            latest = self.filter_bar.scope(self.source)
+            if cancelled:
+                self.filter_error = "Filter update cancelled. Showing the last applied scope."
+                self.status.configure(text="Filter update cancelled.", text_color=TEXT_SECONDARY)
+            elif latest != scope:
+                if self.filter_after is None:
+                    if latest != self.scope:
+                        self._flush_filters()
+                    else:
+                        self.status.configure(text="Filters up to date.", text_color=TEXT_SECONDARY)
+            elif error is not None:
+                self.filter_error = "Invalid filter. Showing the last applied scope."
+                self.status.configure(text=str(error), text_color=STATUS_ERR)
+            else:
+                self._show_scope(scope, result)
+                self.status.configure(
+                    text=f"{self.scope_rows:,} rows match the applied filters.", text_color=STATUS_OK,
+                )
+            self._refresh_filter_status()
 
-        self._start("Applying filters...", lambda con: analysis.preview(con, scope), show)
+        self.previewing_filters = True
+        self._start(
+            "Updating filters?", lambda con: analysis.preview(con, scope),
+            lambda result, _elapsed: finish(result=result),
+            on_failure=lambda error, cancelled: finish(error=error, cancelled=cancelled),
+        )
 
     def _group_fields(self):
         if self.source is None:
@@ -1658,7 +2360,7 @@ class AnalysisApp:
 
         for index, section in enumerate(self.sections):
             result = section.analysis
-            filters = " and ".join(rule.description() for rule in result.scope.filters) or "All rows"
+            filters = result.scope.filter_description()
             selected = index == self.selected_section
             card = ctk.CTkFrame(
                 self.report_list.inner,

@@ -1,3 +1,4 @@
+from calendar import monthrange
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
@@ -5,6 +6,7 @@ from fractions import Fraction
 import gzip
 import math
 from pathlib import Path
+import re
 import tempfile
 import threading
 
@@ -15,15 +17,27 @@ from data_cleaning_tool.duckdb_queries import (
     is_numeric_category, quote_ident, quote_literal,
 )
 from csv_to_parquet_tool.csv_preview import detect_delimiter
+from .filter_order import FilterOrder, combine, filter_numbers, map_filter_order, render_filter_order
 
 
 EXTENSIONS = (".parquet", ".csv", ".tsv", ".csv.gz", ".tsv.gz")
 DELIMITERS = {"Auto": None, "Comma": ",", "Tab": "\t", "Semicolon": ";", "Pipe": "|"}
 HEADERS = {"First row": True, "No header": False, "Auto": None}
-OPERATORS = (
-    "Equals", "Does not equal", "Greater than", "At least", "Less than", "At most",
-    "Contains", "Starts with", "Is NULL", "Is not NULL", "Is empty",
-)
+COMPARISONS = {
+    "Equals": "=", "Does not equal": "<>", "Greater than": ">", "At least": ">=",
+    "Less than": "<", "At most": "<=",
+}
+NULL_OPERATORS = ("Is NULL", "Is not NULL")
+UNARY_OPERATORS = (*NULL_OPERATORS, "Is empty")
+TEXT_OPERATORS = ("Contains", "Starts with", "Is empty")
+MEMBERSHIP_OPERATORS = ("Is any of", "Is none of")
+BIGNUM_MAX_DIGITS = 20_201_779
+DATE_PARTS = ("Year", "Month", "Day")
+CLOCK_PARTS = ("Hour", "Minute", "Second")
+PART_FORMATS = {
+    "Year": ("YYYY", 1, 9999), "Month": ("MM", 1, 12), "Day": ("DD", 1, 31),
+    "Hour": ("HH", 0, 23), "Minute": ("mm", 0, 59), "Second": ("ss", 0, 59),
+}
 METHODS = ("Count rows", "Count values", "Sum", "Average", "Minimum", "Maximum")
 PERIODS = ("As stored", "Day", "Week", "Month", "Year")
 ORDERS = ("Highest value", "Lowest value", "Group ascending")
@@ -88,6 +102,17 @@ class Column:
     def calendar(self):
         return self.data_type.upper().startswith(("DATE", "TIMESTAMP"))
 
+    @property
+    def temporal_parts(self):
+        data_type = self.data_type.upper()
+        if data_type.startswith("TIMESTAMP"):
+            return DATE_PARTS + CLOCK_PARTS
+        if data_type == "DATE":
+            return DATE_PARTS
+        if data_type.startswith("TIME"):
+            return CLOCK_PARTS
+        return ()
+
 
 def _file_stamp(path):
     stat = path.stat()
@@ -119,16 +144,67 @@ class Filter:
     column: str
     operator: str
     value: str = ""
+    parts: tuple[str, ...] = ()
+    values: tuple[str, ...] = ()
 
     def description(self):
-        base = f"{self.column} {self.operator.lower()}"
-        return base if self.operator in ("Is NULL", "Is not NULL", "Is empty") else f"{base} {self.value!r}"
+        field = f"{self.column} ({temporal_format(self.parts)})" if self.parts else self.column
+        base = f"{field} {self.operator.lower()}"
+        if self.operator in MEMBERSHIP_OPERATORS:
+            return f"{base} ({', '.join(repr(value) for value in self.values)})"
+        return base if self.operator in UNARY_OPERATORS else f"{base} {self.value!r}"
+
+
+def temporal_format(parts):
+    date = "-".join(PART_FORMATS[part][0] for part in DATE_PARTS if part in parts)
+    clock = ":".join(PART_FORMATS[part][0] for part in CLOCK_PARTS if part in parts)
+    return " ".join(segment for segment in (date, clock) if segment)
+
+
+def filter_operators(column):
+    """List the available operators, with the default first."""
+    if column.category == "text":
+        return ("Contains", "Starts with", "Equals", "Does not equal", *MEMBERSHIP_OPERATORS, *UNARY_OPERATORS)
+    if column.category == "boolean":
+        return ("Equals", "Does not equal", *NULL_OPERATORS)
+    if column.numeric:
+        return ("Equals", "Greater than", "Less than", "At most", "At least", *MEMBERSHIP_OPERATORS, *NULL_OPERATORS)
+    if column.scalar:
+        return (*COMPARISONS, *NULL_OPERATORS)
+    return NULL_OPERATORS
 
 
 @dataclass(frozen=True)
 class Scope:
     source: Source
     filters: tuple[Filter, ...] = ()
+    order: FilterOrder | None = None
+
+    def numbered_filters(self):
+        referenced = set(filter_numbers(self.order)) if self.order is not None else None
+        return {
+            number: rule
+            for number, rule in enumerate(self.filters, start=1)
+            if (referenced is None or number in referenced)
+            and (rule.operator not in MEMBERSHIP_OPERATORS or rule.values)
+        }
+
+    @property
+    def active_filters(self):
+        return tuple(self.numbered_filters().values())
+
+    def effective_order(self, numbers):
+        if self.order is None:
+            return combine("AND", numbers)
+        return map_filter_order(self.order, {number: number for number in numbers})
+
+    def filter_description(self):
+        filters = self.numbered_filters()
+        if self.order is None:
+            return " and ".join(rule.description() for rule in filters.values()) or "All rows"
+        return render_filter_order(
+            self.effective_order(filters), lambda number: filters[number].description(),
+        ) or "All rows"
 
 
 @dataclass(frozen=True)
@@ -243,15 +319,19 @@ def open_source(con, source_path, delimiter_choice="Auto", header_choice="First 
     return source
 
 
-def _integer_comparison(con, column, comparison, text):
-    name = quote_ident(column.name)
+def _filter_decimal(column, text):
     try:
         value = Decimal(text)
         if not value.is_finite():
             raise InvalidOperation
     except InvalidOperation as exc:
         raise ValueError(f"{text!r} is not valid for {column.name} ({column.data_type}).") from exc
+    return value
 
+
+def _integer_comparison(con, column, comparison, text):
+    name = quote_ident(column.name)
+    value = _filter_decimal(column, text)
     bound = value.to_integral_value(rounding=ROUND_FLOOR)
     if value != bound:
         if comparison in ("=", "<>"):
@@ -270,51 +350,125 @@ def _integer_comparison(con, column, comparison, text):
     return (f"{name} IS NOT NULL" if matches else "FALSE"), []
 
 
+def _temporal_comparison(column, rule, name):
+    parts = tuple(part for part in column.temporal_parts if part in rule.parts)
+    if len(parts) != len(rule.parts):
+        raise ValueError(f"Select available date or time parts for {column.name}.")
+    value_format = temporal_format(parts)
+    pattern = re.sub(r"[A-Za-z]+", lambda match: f"([0-9]{{{len(match[0])}}})", value_format)
+    match = re.fullmatch(pattern, rule.value.strip())
+    error = f"Enter a valid {value_format} value for {column.name}."
+    if not match:
+        raise ValueError(error)
+    values = dict(zip(parts, map(int, match.groups())))
+    for part, value in values.items():
+        _, minimum, maximum = PART_FORMATS[part]
+        if not minimum <= value <= maximum:
+            raise ValueError(error)
+    if "Month" in values and "Day" in values:
+        if values["Day"] > monthrange(values.get("Year", 2000), values["Month"])[1]:
+            raise ValueError(error)
+
+    extracts = [f"date_part('{part.lower()}', {name})" for part in parts]
+    present = " AND ".join(f"{extract} IS NOT NULL" for extract in extracts)
+    operator = COMPARISONS[rule.operator]
+    if len(parts) == 1:
+        return f"{extracts[0]} {operator} ?", list(values.values())
+    placeholders = ", ".join("?" for _ in parts)
+    predicate = f"row({', '.join(extracts)}) {operator} row({placeholders})"
+    return f"({present} AND {predicate})", list(values.values())
+
+
+def _membership(con, column, name, rule):
+    positive = rule.operator == "Is any of"
+    values = list(rule.values)
+    value_rows = "unnest(?::VARCHAR[]) AS choices(value)"
+    cast = f"TRY_CAST(value AS {column.data_type})"
+    if column.category == "integer" or column.data_type.upper() == "BIGNUM":
+        bounds = [_filter_decimal(column, text) for text in values]
+        if column.category == "integer":
+            bounds = [bound for bound in bounds if bound.copy_abs() < 10**39]
+        else:
+            bounds = [bound for bound in bounds if bound.is_zero() or bound.adjusted() < BIGNUM_MAX_DIGITS]
+        values = [format(bound.to_integral_value(), "f") for bound in bounds if bound == bound.to_integral_value()]
+        if not values:
+            return ("FALSE" if positive else f"{name} IS NOT NULL"), []
+        # Nonrepresentable integers cannot equal a value in the column.
+        query = f"SELECT {cast} FROM {value_rows} WHERE {cast} IS NOT NULL"
+    elif column.category == "decimal":
+        parsed = con.execute(f"SELECT value, CAST({cast} AS VARCHAR) FROM {value_rows}", [values]).fetchall()
+        # Compare at the column's precision without matching rounded values.
+        values = []
+        for text, exact in parsed:
+            bound = _filter_decimal(column, text)
+            if exact is not None and Decimal(exact) == bound:
+                values.append(text)
+        if not values:
+            return ("FALSE" if positive else f"{name} IS NOT NULL"), []
+        query = f"SELECT {cast} FROM {value_rows}"
+    elif column.numeric:
+        invalid = con.execute(f"SELECT value FROM {value_rows} WHERE {cast} IS NULL LIMIT 1", [values]).fetchone()
+        if invalid:
+            raise ValueError(f"{invalid[0]!r} is not valid for {column.name} ({column.data_type}).")
+        query = f"SELECT {cast} FROM {value_rows}"
+    elif column.category == "text":
+        query = f"SELECT value FROM {value_rows}"
+    else:
+        raise ValueError(f"{rule.operator} requires a number or text column.")
+    operator = "IN" if positive else "NOT IN"
+    return f"({name} IS NOT NULL AND {name} {operator} ({query}))", [values]
+
+
+def _filter_predicate(con, source, rule):
+    column = source.column(rule.column)
+    name = quote_ident(column.name)
+    op = rule.operator
+    if op in NULL_OPERATORS:
+        return f"{name} {op.upper()}", []
+    if op in MEMBERSHIP_OPERATORS:
+        return _membership(con, column, name, rule)
+    if rule.parts and op in COMPARISONS:
+        return _temporal_comparison(column, rule, name)
+    if op in TEXT_OPERATORS:
+        if column.category != "text":
+            raise ValueError(f"{op} requires a text column. {column.name} is {column.data_type}.")
+        if op == "Is empty":
+            return f"{name} = ''", []
+        function = "contains" if op == "Contains" else "starts_with"
+        return f"{function}({name}, ?)", [rule.value]
+    if op not in COMPARISONS:
+        raise ValueError("Select a filter operator from the list.")
+    if not column.scalar:
+        raise ValueError(f"{column.name} supports only NULL filters.")
+    comparison = COMPARISONS[op]
+    if column.category == "integer":
+        return _integer_comparison(con, column, comparison, rule.value)
+    if column.category != "text":
+        parsed = con.execute(f"SELECT TRY_CAST(? AS {column.data_type})", [rule.value]).fetchall()[0][0]
+        if parsed is None:
+            raise ValueError(f"{rule.value!r} is not valid for {column.name} ({column.data_type}).")
+    return f"{name} {comparison} CAST(? AS {column.data_type})", [rule.value]
+
+
 def _scoped_from(con, scope):
     scope.source.verify()
-    predicates = []
+    predicates = {}
     params = []
-    comparisons = {
-        "Equals": "=", "Does not equal": "<>", "Greater than": ">", "At least": ">=",
-        "Less than": "<", "At most": "<=",
-    }
-    for rule in scope.filters:
-        column = scope.source.column(rule.column)
-        name = quote_ident(column.name)
-        op = rule.operator
-        if op in ("Is NULL", "Is not NULL"):
-            predicates.append(f"{name} {op.upper()}")
-        elif op in ("Contains", "Starts with", "Is empty"):
-            if column.category != "text":
-                raise ValueError(f"{op} requires a text column. {column.name} is {column.data_type}.")
-            if op == "Is empty":
-                predicates.append(f"{name} = ''")
-            else:
-                function = "contains" if op == "Contains" else "starts_with"
-                predicates.append(f"{function}({name}, ?)")
-                params.append(rule.value)
-        elif op in comparisons:
-            if not column.scalar:
-                raise ValueError(f"{column.name} supports only NULL filters.")
-            if column.category == "integer":
-                predicate, values = _integer_comparison(con, column, comparisons[op], rule.value)
-                predicates.append(predicate)
-                params.extend(values)
-                continue
-            if column.category != "text":
-                parsed = con.execute(f"SELECT TRY_CAST(? AS {column.data_type})", [rule.value]).fetchall()[0][0]
-                if parsed is None:
-                    raise ValueError(f"{rule.value!r} is not valid for {column.name} ({column.data_type}).")
-            predicates.append(f"{name} {comparisons[op]} CAST(? AS {column.data_type})")
-            params.append(rule.value)
-        else:
-            raise ValueError("Select a filter operator from the list.")
-    where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+    for number, rule in scope.numbered_filters().items():
+        predicates[number] = _filter_predicate(con, scope.source, rule)
+
+    def render(number):
+        predicate, values = predicates[number]
+        params.extend(values)
+        return predicate
+
+    expression = render_filter_order(scope.effective_order(predicates), render)
+    where = f" WHERE {expression}" if expression else ""
     return f"FROM {scope.source.relation} AS analysis_source{where}", params
 
 
 def _row_count(con, scope, clause, params):
-    if not scope.filters:
+    if not scope.active_filters:
         return scope.source.row_count
     return con.execute(f"SELECT COUNT(*) {clause}", params).fetchall()[0][0]
 
