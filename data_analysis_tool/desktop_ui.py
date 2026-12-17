@@ -367,7 +367,7 @@ class CellInspector(ctk.CTkToplevel):
 class ResultGrid(ctk.CTkFrame):
     """Data grid matching data_cleaning_tool's fast Canvas header and PreviewGrid."""
 
-    def __init__(self, master):
+    def __init__(self, master, *, on_sort=None, on_quick_filter=None):
         super().__init__(master, fg_color=BG_CARD, corner_radius=6)
         self.row_font = tkfont.Font(self, family="Segoe UI", size=9)
         self.header_font = tkfont.Font(self, family="Segoe UI", size=9, weight="bold")
@@ -382,6 +382,11 @@ class ResultGrid(ctk.CTkFrame):
         self._tip_window = None
         self._tip_column = None
         self._inspector = None
+        self.table = None
+        self.sort_order = {}
+        self.on_sort = on_sort
+        self.on_quick_filter = on_quick_filter
+        self.actions_enabled = False
 
         self.header = tk.Canvas(
             self, height=self.header_height, bg=BG_HEADER, highlightthickness=0, bd=0, xscrollincrement=1,
@@ -405,6 +410,25 @@ class ResultGrid(ctk.CTkFrame):
         self.header.bind("<Motion>", self._on_header_motion)
         self.header.bind("<Leave>", self._hide_header_tip)
         self.header.bind("<Unmap>", self._hide_header_tip)
+        if on_sort is not None:
+            self.header.bind("<Button-1>", self._sort_header)
+        if on_quick_filter is not None:
+            self.cell_menu = tk.Menu(
+                self, tearoff=False, bg=BG_CARD, fg=TEXT_PRIMARY,
+                activebackground=ACTIVE_RULE_BG, activeforeground=TEXT_PRIMARY, font=("Segoe UI", 9),
+            )
+            self.grid_view.bind("<Button-3>", self._quick_filter_menu)
+
+    def set_actions_enabled(self, enabled):
+        self.actions_enabled = enabled
+        if self.on_sort is not None:
+            self.header.configure(cursor="hand2" if enabled else "")
+
+    def _sort_header(self, event):
+        column = bisect_right(self.edges, self.header.canvasx(event.x)) - 1
+        if self.actions_enabled and 0 <= column < len(self.names):
+            self._hide_header_tip()
+            self.on_sort(self.names[column])
 
     def _xview(self, first, last):
         self.horizontal.set(first, last)
@@ -444,6 +468,11 @@ class ResultGrid(ctk.CTkFrame):
             lines.append(f"Type: {dtype}")
         if name in self.fallback_columns:
             lines.append("CSV fallback: read as text after validation")
+        if name in self.sort_order:
+            priority, direction = self.sort_order[name]
+            lines.append(f"Sort priority {priority}: {'Ascending' if direction == 'ASC' else 'Descending'}")
+        if self.on_sort is not None:
+            lines.append("Click to cycle ascending, descending, and no sort.")
         if len(lines) == 1 and len(name) <= 18:
             return
         self._tip_column = column
@@ -472,23 +501,57 @@ class ResultGrid(ctk.CTkFrame):
             self._tip_window.destroy()
             self._tip_window = None
 
-    def _show_cell(self, event):
+    def _cell_at(self, event):
         view = self.grid_view
         row = int(view.canvasy(event.y) // view.row_height)
         column = bisect_right(view.edges, view.canvasx(event.x)) - 1
         if 0 <= row < view.row_count and 0 <= column < len(view.columns):
+            return row, column
+        return None
+
+    def _show_cell(self, event):
+        cell = self._cell_at(event)
+        if cell is not None:
+            row, column = cell
             if self._inspector is not None and self._inspector.winfo_exists():
                 self._inspector.destroy()
             self._inspector = CellInspector(
-                self.winfo_toplevel(), self.names[column], row, view.columns[column][row],
+                self.winfo_toplevel(), self.names[column], row, self.grid_view.columns[column][row],
             )
 
-    def show(self, table=None, *, column_types=None, fallback_columns=()):
+    def _quick_filter_menu(self, event):
+        cell = self._cell_at(event)
+        if not self.actions_enabled or cell is None:
+            return
+        row, index = cell
+        column = analysis.Column(self.names[index], self.column_types[self.names[index]])
+        value = self.table.filter_value(row, index)
+        rules = analysis.quick_filters(column, value)
+        labels = {"Equals": "Filter to this value", "Does not equal": "Does not equal this value"}
+        self.cell_menu.delete(0, "end")
+        for rule in rules:
+            self.cell_menu.add_command(
+                label=labels.get(rule.operator, f"Filter: {rule.operator}"),
+                command=lambda selected=rule: self.on_quick_filter(selected),
+            )
+        self.grid_view.selected_row = row
+        self.grid_view.schedule_draw()
+        try:
+            self.cell_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.cell_menu.grab_release()
+
+    def show(self, table=None, *, column_types=None, fallback_columns=(), sort_order=(), preserve_horizontal=False):
+        left = bisect_right(self.edges, self.header.canvasx(0)) - 1
+        offset = self.header.canvasx(0) - self.edges[left] if 0 <= left < len(self.names) else 0
+        preserve_horizontal = preserve_horizontal and table is not None and table.headers == self.names
         self._hide_header_tip()
         self.header.delete("all")
+        self.table = table
         self.names = table.headers if table else ()
         self.column_types = dict(column_types) if column_types else {}
         self.fallback_columns = set(fallback_columns)
+        self.sort_order = {name: (position, direction) for position, (name, direction) in enumerate(sort_order, 1)}
 
         if not self.names:
             self.edges = [0]
@@ -496,7 +559,7 @@ class ResultGrid(ctk.CTkFrame):
             self.grid_view.set_data([], [0], 0)
             return
 
-        columns = list(zip(*table.rows)) if table and table.rows else [()] * len(self.names)
+        columns = list(zip(*table.display_rows)) if table and table.rows else [()] * len(self.names)
         edges = [0]
         y_center = self.header_height / 2.0
         for name, values in zip(self.names, columns, strict=True):
@@ -506,17 +569,24 @@ class ResultGrid(ctk.CTkFrame):
             if dtype:
                 tag = _short_type(dtype) + ("*" if name in self.fallback_columns else "")
                 tag_width = self.type_font.measure(tag) + 12
+            sort_badge = ""
+            sort_width = 0
+            if name in self.sort_order:
+                position, direction = self.sort_order[name]
+                sort_badge = f"{position}{'↑' if direction == 'ASC' else '↓'}"
+                sort_width = self.header_font.measure(sort_badge) + 12
 
-            name_width = self.header_font.measure(name[:100]) + tag_width + 16
+            name_width = self.header_font.measure(name[:100]) + tag_width + sort_width + 16
             widths = [name_width]
             widths.extend(self.row_font.measure(format_preview_cell(value)[:100]) + 14 for value in values[:40])
             width = max(84, min(320, max(widths)))
 
             x = edges[-1]
             self.header.create_rectangle(
-                x, 0, x + width, self.header_height, fill=BG_HEADER_CELL, outline=BORDER_SUBTLE, width=1,
+                x, 0, x + width, self.header_height,
+                fill=ACTIVE_RULE_BG if sort_badge else BG_HEADER_CELL, outline=BORDER_SUBTLE, width=1,
             )
-            max_name_width = max(24, width - tag_width - 14)
+            max_name_width = max(24, width - tag_width - sort_width - 14)
             short_name = (
                 name if self.header_font.measure(name[:100]) <= max_name_width
                 else self.grid_view.fit_text(name, max_name_width)
@@ -527,7 +597,11 @@ class ResultGrid(ctk.CTkFrame):
             if tag is not None:
                 tag_color = STATUS_INFO if name in self.fallback_columns else TEXT_SECONDARY
                 self.header.create_text(
-                    x + width - 7, y_center, text=tag, font=self.type_font, fill=tag_color, anchor="e",
+                    x + width - 7 - sort_width, y_center, text=tag, font=self.type_font, fill=tag_color, anchor="e",
+                )
+            if sort_badge:
+                self.header.create_text(
+                    x + width - 7, y_center, text=sort_badge, font=self.header_font, fill=STATUS_INFO, anchor="e",
                 )
             edges.append(x + width)
 
@@ -535,6 +609,9 @@ class ResultGrid(ctk.CTkFrame):
         self.header.configure(scrollregion=(0, 0, edges[-1], self.header_height))
         self.header.xview_moveto(0)
         self.grid_view.set_data(columns, edges, len(table.rows) if table else 0)
+        if preserve_horizontal and 0 <= left < len(self.names):
+            position = edges[left] + min(offset, edges[left + 1] - edges[left] - 1)
+            self.grid_view.xview_moveto(position / edges[-1])
 
 
 class ChartPanel(ctk.CTkFrame):
@@ -1178,6 +1255,132 @@ class FilterOrderDialog(ctk.CTkToplevel):
             self.master.after_idle(lambda: self.entry.focus_force() if self.winfo_exists() else None)
 
 
+class ProfileSelectionDialog(ctk.CTkToplevel):
+    def __init__(self, master, title, choices, selected, apply, *, searchable=False):
+        super().__init__(master)
+        self.withdraw()
+        self.title(title)
+        self.geometry("510x520")
+        self.minsize(390, 330)
+        self.configure(fg_color=BG_WINDOW)
+        self.transient(master)
+        self.included = set(selected)
+        self.order = [*selected, *(choice for choice in choices if choice not in self.included)]
+        self.apply = apply
+        self.query = tk.StringVar(self)
+
+        ctk.CTkLabel(
+            self, text="Click a checkbox to include or exclude. Select an item to move it.",
+            font=("Segoe UI", 11), text_color=TEXT_SECONDARY, anchor="w",
+        ).pack(fill="x", padx=14, pady=(10, 6))
+        if searchable:
+            search = ctk.CTkEntry(
+                self, textvariable=self.query, placeholder_text="Search source columns",
+                fg_color=BG_INPUT, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+            )
+            search.pack(fill="x", padx=14, pady=(0, 6))
+        toolbar = ctk.CTkFrame(self, fg_color="transparent")
+        toolbar.pack(fill="x", padx=14, pady=(0, 6))
+        _create_button(toolbar, "Select all", lambda: self._select_all(True), width=85).pack(side="left", padx=(0, 6))
+        _create_button(toolbar, "Clear all", lambda: self._select_all(False), width=85).pack(side="left")
+        self.count_label = ctk.CTkLabel(toolbar, text="", font=("Segoe UI", 11), text_color=TEXT_SECONDARY)
+        self.count_label.pack(side="right")
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=14)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+        self.items = tk.StringVar(self)
+        self.item_font = tkfont.Font(root=self, family="Segoe UI", size=-round(body._apply_widget_scaling(12)))
+        self.listbox = tk.Listbox(
+            body, listvariable=self.items, exportselection=False, width=1, activestyle="none",
+            bg=BG_SURFACE, fg=TEXT_PRIMARY, selectbackground=ACTIVE_RULE_BG, selectforeground=TEXT_PRIMARY,
+            font=self.item_font, highlightthickness=1, highlightbackground=BORDER_SUBTLE, borderwidth=0,
+        )
+        self.listbox.grid(row=0, column=0, sticky="nsew")
+        vertical = _create_scrollbar(body, "vertical", self.listbox.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = _create_scrollbar(body, "horizontal", self.listbox.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.listbox.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.listbox.bind("<Button-1>", self._click)
+        self.listbox.bind("<space>", self._toggle_selected)
+        self.query.trace_add("write", lambda *_: self._render())
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(fill="x", padx=14, pady=10)
+        _create_button(footer, "Move up", lambda: self._move(-1), width=82).pack(side="left", padx=(0, 6))
+        _create_button(footer, "Move down", lambda: self._move(1), width=90).pack(side="left")
+        self.apply_button = _create_button(footer, "Apply", self._submit, width=80, primary=True)
+        self.apply_button.pack(side="right")
+        _create_button(footer, "Cancel", self.destroy, width=80).pack(side="right", padx=(0, 6))
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self._render()
+        self.deiconify()
+        self.after_idle(self._focus_list)
+
+    def _focus_list(self):
+        if self.winfo_exists():
+            self.grab_set()
+            self.listbox.focus_set()
+
+    def _render(self, selected=None):
+        query = self.query.get().casefold()
+        self.visible = [choice for choice in self.order if query in choice.casefold()]
+        self.items.set(tuple(f"{'☑' if choice in self.included else '☐'}   {choice}" for choice in self.visible))
+        self.listbox.selection_clear(0, "end")
+        if selected in self.visible:
+            index = self.visible.index(selected)
+            self.listbox.selection_set(index)
+            self.listbox.activate(index)
+            self.listbox.see(index)
+        self.count_label.configure(text=f"{len(self.included)} of {len(self.order)} included")
+        _set_button_state(self.apply_button, "normal" if self.included else "disabled", primary=True)
+
+    def _select_all(self, include):
+        self.included = set(self.order) if include else set()
+        self._render()
+
+    def _click(self, event):
+        index = self.listbox.nearest(event.y)
+        bounds = self.listbox.bbox(index)
+        checkbox_width = self.item_font.measure("☑   ")
+        if bounds and bounds[1] <= event.y < bounds[1] + bounds[3] and event.x < bounds[0] + checkbox_width:
+            self._toggle(self.visible[index])
+            return "break"
+
+    def _toggle(self, choice):
+        if choice in self.included:
+            self.included.remove(choice)
+        else:
+            self.included.add(choice)
+        self._render(choice)
+
+    def _toggle_selected(self, _event=None):
+        selected = self.listbox.curselection()
+        if selected:
+            self._toggle(self.visible[selected[0]])
+        return "break"
+
+    def _move(self, step):
+        selected = self.listbox.curselection()
+        if not selected:
+            return
+        index = selected[0]
+        target = index + step
+        if 0 <= target < len(self.visible):
+            choice = self.visible[index]
+            first = self.order.index(choice)
+            second = self.order.index(self.visible[target])
+            self.order[first], self.order[second] = self.order[second], self.order[first]
+            self._render(choice)
+
+    def _submit(self):
+        if self.included:
+            self.apply(tuple(choice for choice in self.order if choice in self.included))
+            self.destroy()
+
+
 class FilterBar(ScrollableList):
     def __init__(self, master, on_change):
         super().__init__(master, height=76)
@@ -1273,14 +1476,21 @@ class FilterBar(ScrollableList):
             elif cleanup and pill is not None:
                 self.finish_edit(pill)
 
-    def add(self, column):
+    def add(self, column, rule=None):
         pill = FilterPill(self, column, self.next_number)
         self.next_number += 1
         self.pills.append(pill)
         if self.order is not None:
             self.order = combine("AND", (self.order, pill.number))
         self.queue_layout()
-        self.after_idle(self._focus_new, pill)
+        if rule is None:
+            self.after_idle(self._focus_new, pill)
+        else:
+            pill.operator = rule.operator
+            pill.value.set(rule.value)
+            pill.refresh()
+            self.update_rule(pill)
+            self.after_idle(lambda: self.reveal(pill) if pill in self.pills else None)
 
     def _focus_new(self, pill):
         if pill in self.pills:
@@ -1510,6 +1720,8 @@ class AnalysisApp:
         self.source = None
         self.scope = None
         self.scope_rows = 0
+        self.data_sort = ()
+        self.requested_sort = ()
         self.filter_after = None
         self.previewing_filters = False
         self.filter_error = ""
@@ -1759,29 +1971,49 @@ class AnalysisApp:
         )
         self.data_caption.pack(side="left", fill="x", expand=True)
 
-        self.data_grid = ResultGrid(preview_card)
+        self.clear_sort_button = _create_button(
+            preview_header, "Clear sort", self.clear_data_sort, width=86, height=26, state="disabled",
+        )
+        self.clear_sort_button.pack(side="right", padx=(8, 0))
+        ctk.CTkLabel(
+            preview_header, text="Click headers to sort · Right-click cells to filter",
+            font=("Segoe UI", 11), text_color=TEXT_SECONDARY,
+        ).pack(side="right")
+
+        self.data_grid = ResultGrid(preview_card, on_sort=self.cycle_data_sort, on_quick_filter=self.apply_quick_filter)
         self.data_grid.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
     def _build_analyses(self):
+        self.profile_rows = ()
+        self.profile_fields = analysis.PROFILE_FIELDS
+        self.profile_string_lengths = tk.BooleanVar(self.root, value=False)
         self.profile_page = AnalysisPage(
             self,
             self.tab_frames["Profile"],
             "Column Profile",
-            "Per-column completeness, distinct estimates, and numeric spread",
-            "Run Profile",
-            lambda: self.run_page(self.profile_page, analysis.profile),
+            "Select the rows and statistics to summarize",
+            "Summarize",
+            self.run_profile,
+            requirement="profile",
             run_width=116,
         )
-        ctk.CTkLabel(
-            self.profile_page.controls,
-            text=(
-                "Computes NULLs, empty strings, approximate distinct counts, min/max, mean, "
-                "approximate median, sample standard deviation, and non-finite counts for the active scope."
-            ),
-            font=("Segoe UI", 11),
-            text_color=TEXT_SECONDARY,
-            anchor="w",
-        ).pack(fill="x")
+        controls = self.profile_page.controls
+        self.profile_rows_button = self.button(
+            controls, "Rows", self.choose_profile_rows, width=156, height=28,
+        )
+        self.profile_fields_button = self.button(
+            controls, "Columns", self.choose_profile_fields, width=156, height=28,
+        )
+        self.profile_lengths_checkbox = ctk.CTkCheckBox(
+            controls, text="Use string lengths for statistics", variable=self.profile_string_lengths,
+            command=self._profile_settings_changed, font=("Segoe UI", 11), text_color=TEXT_PRIMARY,
+            fg_color=ACCENT_BLUE, hover_color=ACCENT_BLUE_HOVER, border_color=BORDER_INPUT,
+            checkbox_width=18, checkbox_height=18, state="disabled",
+        )
+        self.profile_lengths_checkbox.pack(side="left", padx=(8, 0))
+        add_hover_tip(self.profile_rows_button, "Choose the source columns to include as profile rows.")
+        add_hover_tip(self.profile_fields_button, "Choose and reorder the profile statistics included in the table and report.")
+        self._update_profile_selection_labels()
 
         self.groups_page = AnalysisPage(
             self,
@@ -1964,6 +2196,7 @@ class AnalysisApp:
         available = {
             "always": True,
             "source": bool(columns),
+            "profile": bool(columns and self.profile_rows and self.profile_fields),
             "groups": group is not None,
             "measure": group is not None and method != "Count rows",
             "period": bool(group and group.calendar),
@@ -1980,6 +2213,8 @@ class AnalysisApp:
                 _set_entry_state(control, state)
             elif kind == "menu":
                 _set_option_menu_state(control, state)
+
+        _configure_changed(self.profile_lengths_checkbox, state="normal" if columns and not busy else "disabled")
 
         notes_state = "normal" if bool(columns) and not busy else "disabled"
         if str(self.notes._textbox.cget("state")) != notes_state:
@@ -2002,6 +2237,8 @@ class AnalysisApp:
         _set_button_state(self.add_filter_button, "normal" if filter_enabled else "disabled", primary=True)
         _set_button_state(self.filter_order_button, "normal" if filter_enabled else "disabled")
         self.filter_bar.set_enabled(filter_enabled)
+        self.data_grid.set_actions_enabled(filter_enabled)
+        _set_button_state(self.clear_sort_button, "normal" if filter_enabled and self.requested_sort else "disabled")
         _set_cancel_state(self.cancel_button, working and not self.active.cancelled.is_set())
         self._update_nav_badges()
 
@@ -2139,6 +2376,7 @@ class AnalysisApp:
         different_source = self.source != scope.source
         self.source = scope.source
         self.filter_error = ""
+        self.requested_sort = ()
         self.filter_bar.set_columns(self.source.columns)
         if different_source:
             self.sections.clear()
@@ -2151,6 +2389,9 @@ class AnalysisApp:
             self._render_report_list()
 
         columns = self.source.columns
+        if different_source:
+            self.profile_rows = tuple(col.name for col in columns)
+        self._update_profile_selection_labels()
         self.source_label.configure(
             text=f"{self.source.path.name}  ({self.source.row_count:,} total rows, {len(columns):,} cols)",
             text_color=TEXT_PRIMARY,
@@ -2178,13 +2419,18 @@ class AnalysisApp:
         else:
             self.status.configure(text=f"Loaded in {duration}.", text_color=STATUS_OK)
 
-    def _show_scope(self, scope, result):
+    def _show_scope(self, scope, result, sort_order=(), *, clear_analyses=True, preserve_horizontal=False):
         self.scope = scope
+        self.data_sort = sort_order
         self.scope_rows, table = result
         col_types = {col.name: col.data_type for col in scope.source.columns}
-        self.data_grid.show(table, column_types=col_types, fallback_columns=scope.source.fallback_columns)
-        for page in self.pages:
-            page.clear()
+        self.data_grid.show(
+            table, column_types=col_types, fallback_columns=scope.source.fallback_columns,
+            sort_order=sort_order, preserve_horizontal=preserve_horizontal,
+        )
+        if clear_analyses:
+            for page in self.pages:
+                page.clear()
         applied = len(scope.active_filters)
         shown = min(self.scope_rows, analysis.PREVIEW_LIMIT)
         self.data_caption.configure(
@@ -2199,8 +2445,8 @@ class AnalysisApp:
         applied = len(self.scope.active_filters)
         if self.filter_error:
             text, color = self.filter_error, STATUS_ERR
-        elif self.filter_after is not None or self.previewing_filters:
-            text, color = "Updating filters?", STATUS_INFO
+        elif (self.filter_after is not None or self.previewing_filters) and self.filter_bar.scope(self.source) != self.scope:
+            text, color = "Updating filters...", STATUS_INFO
         elif applied:
             text = f"{applied} active ({self.scope_rows:,} matching rows)"
             color = STATUS_OK
@@ -2217,6 +2463,35 @@ class AnalysisApp:
             self.filter_bar.finish_edit(self.filter_bar.editing_pill)
         FilterOrderDialog(self.root, self.filter_bar.display_order(), self.filter_bar.set_order)
 
+    def cycle_data_sort(self, name):
+        if not self.data_grid.actions_enabled:
+            return
+        self.filter_bar.dismiss_picker()
+        if self.filter_bar.editing_pill is not None:
+            self.filter_bar.finish_edit(self.filter_bar.editing_pill)
+        order = dict(self.requested_sort)
+        current = order.get(name)
+        if current == "DESC":
+            del order[name]
+        else:
+            order[name] = "DESC" if current == "ASC" else "ASC"
+        self.requested_sort = tuple(order.items())
+        self.filters_changed()
+        self.update_controls()
+
+    def clear_data_sort(self):
+        self.requested_sort = ()
+        self.filters_changed()
+        self.update_controls()
+
+    def apply_quick_filter(self, rule):
+        if not self.data_grid.actions_enabled:
+            return
+        self.filter_bar.dismiss_picker()
+        if self.filter_bar.editing_pill is not None:
+            self.filter_bar.finish_edit(self.filter_bar.editing_pill)
+        self.filter_bar.add(self.source.column(rule.column), rule)
+
     def _cancel_filter_timer(self):
         if self.filter_after is not None:
             self.root.after_cancel(self.filter_after)
@@ -2227,7 +2502,7 @@ class AnalysisApp:
         had_error = bool(self.filter_error)
         self._cancel_filter_timer()
         self.filter_error = ""
-        if self.filter_bar.scope(self.source) != self.scope:
+        if self.filter_bar.scope(self.source) != self.scope or self.requested_sort != self.data_sort:
             self.filter_after = self.root.after_idle(self._flush_filters)
         elif had_error and not self.previewing_filters:
             self.status.configure(text="Filters up to date.", text_color=TEXT_SECONDARY)
@@ -2240,7 +2515,9 @@ class AnalysisApp:
         if self.active is not None:
             return
         scope = self.filter_bar.scope(self.source)
-        if scope == self.scope:
+        sort_order = self.requested_sort
+        scope_changed = scope != self.scope
+        if not scope_changed and sort_order == self.data_sort:
             self._refresh_filter_status()
             self.update_controls()
             return
@@ -2249,27 +2526,33 @@ class AnalysisApp:
             self.previewing_filters = False
             latest = self.filter_bar.scope(self.source)
             if cancelled:
-                self.filter_error = "Filter update cancelled. Showing the last applied scope."
-                self.status.configure(text="Filter update cancelled.", text_color=TEXT_SECONDARY)
-            elif latest != scope:
+                self.requested_sort = self.data_sort
+                if latest != self.scope:
+                    self.filter_error = "Filter update cancelled. Showing the last applied scope."
+                self.status.configure(text="Preview update cancelled.", text_color=TEXT_SECONDARY)
+            elif latest != scope or self.requested_sort != sort_order:
                 if self.filter_after is None:
-                    if latest != self.scope:
+                    if latest != self.scope or self.requested_sort != self.data_sort:
                         self._flush_filters()
                     else:
-                        self.status.configure(text="Filters up to date.", text_color=TEXT_SECONDARY)
+                        self.status.configure(text="Preview up to date.", text_color=TEXT_SECONDARY)
             elif error is not None:
-                self.filter_error = "Invalid filter. Showing the last applied scope."
+                self.requested_sort = self.data_sort
+                if scope_changed:
+                    self.filter_error = "Invalid filter. Showing the last applied scope."
                 self.status.configure(text=str(error), text_color=STATUS_ERR)
             else:
-                self._show_scope(scope, result)
+                self._show_scope(scope, result, sort_order, clear_analyses=scope_changed, preserve_horizontal=True)
+                message = f"{self.scope_rows:,} rows match the applied filters." if scope_changed else "Preview sorted."
                 self.status.configure(
-                    text=f"{self.scope_rows:,} rows match the applied filters.", text_color=STATUS_OK,
+                    text=message, text_color=STATUS_OK,
                 )
             self._refresh_filter_status()
 
         self.previewing_filters = True
         self._start(
-            "Updating filters?", lambda con: analysis.preview(con, scope),
+            "Updating filters..." if scope_changed else "Sorting data preview...",
+            lambda con: analysis.preview(con, scope, sort_order),
             lambda result, _elapsed: finish(result=result),
             on_failure=lambda error, cancelled: finish(error=error, cancelled=cancelled),
         )
@@ -2302,6 +2585,42 @@ class AnalysisApp:
             self.status.configure(text=f"Completed in {format_duration(elapsed)}.", text_color=STATUS_OK)
 
         self._start("Analyzing the applied scope...", work, show)
+
+    def _update_profile_selection_labels(self):
+        total_rows = len(self.source.columns) if self.source else 0
+        self.profile_rows_button.configure(text=f"Rows ({len(self.profile_rows)}/{total_rows})")
+        self.profile_fields_button.configure(text=f"Columns ({len(self.profile_fields)}/{len(analysis.PROFILE_FIELDS)})")
+
+    def _profile_settings_changed(self):
+        self._update_profile_selection_labels()
+        self.profile_page.clear()
+        self.update_controls()
+
+    def choose_profile_rows(self):
+        def apply(selected):
+            if selected != self.profile_rows:
+                self.profile_rows = selected
+                self._profile_settings_changed()
+
+        ProfileSelectionDialog(
+            self.root, "Profile rows — source columns", tuple(col.name for col in self.source.columns),
+            self.profile_rows, apply, searchable=True,
+        )
+
+    def choose_profile_fields(self):
+        def apply(selected):
+            if selected != self.profile_fields:
+                self.profile_fields = selected
+                self._profile_settings_changed()
+
+        ProfileSelectionDialog(
+            self.root, "Profile columns — statistics", analysis.PROFILE_FIELDS, self.profile_fields, apply,
+        )
+
+    def run_profile(self):
+        self.run_page(
+            self.profile_page, analysis.profile, self.profile_rows, self.profile_fields, self.profile_string_lengths.get(),
+        )
 
     def run_groups(self):
         self.run_page(

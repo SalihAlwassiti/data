@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from fractions import Fraction
 import gzip
+import json
 import math
 from pathlib import Path
 import re
@@ -28,8 +29,8 @@ COMPARISONS = {
     "Less than": "<", "At most": "<=",
 }
 NULL_OPERATORS = ("Is NULL", "Is not NULL")
-UNARY_OPERATORS = (*NULL_OPERATORS, "Is empty")
-TEXT_OPERATORS = ("Contains", "Starts with", "Is empty")
+UNARY_OPERATORS = (*NULL_OPERATORS, "Is empty", "Is not empty")
+TEXT_OPERATORS = ("Contains", "Starts with", "Is empty", "Is not empty")
 MEMBERSHIP_OPERATORS = ("Is any of", "Is none of")
 BIGNUM_MAX_DIGITS = 20_201_779
 DATE_PARTS = ("Year", "Month", "Day")
@@ -43,6 +44,14 @@ PERIODS = ("As stored", "Day", "Week", "Month", "Year")
 ORDERS = ("Highest value", "Lowest value", "Group ascending")
 PREVIEW_LIMIT = 200
 SCATTER_LIMIT = 1_000
+PROFILE_FIELDS = (
+    "Column", "Type", "NULLs", "NULL %", "Blanks", "Blank %",
+    "Unique (Approx.)", "Unique % (Approx.)", "Zero count", "Zero %",
+    "Min", "Max", "Mean", "Median (Approx.)", "Mode & Mode %", "Sample values",
+)
+PROFILE_PERCENT_COUNTS = {
+    "NULL %": "NULLs", "Blank %": "Blanks", "Unique % (Approx.)": "Unique (Approx.)", "Zero %": "Zero count",
+}
 
 
 class Operation:
@@ -168,10 +177,21 @@ def filter_operators(column):
     if column.category == "boolean":
         return ("Equals", "Does not equal", *NULL_OPERATORS)
     if column.numeric:
-        return ("Equals", "Greater than", "Less than", "At most", "At least", *MEMBERSHIP_OPERATORS, *NULL_OPERATORS)
+        return ("Equals", "Does not equal", "Greater than", "Less than", "At most", "At least", *MEMBERSHIP_OPERATORS, *NULL_OPERATORS)
     if column.scalar:
         return (*COMPARISONS, *NULL_OPERATORS)
     return NULL_OPERATORS
+
+
+def quick_filters(column, value):
+    """Build editable filters from an exact preview cell value."""
+    if value is None:
+        return (Filter(column.name, "Is NULL"), Filter(column.name, "Is not NULL"))
+    if not column.scalar:
+        return (Filter(column.name, "Is not NULL"), Filter(column.name, "Is NULL"))
+    if column.category == "text" and value == "":
+        return (Filter(column.name, "Is empty"), Filter(column.name, "Is not empty"))
+    return (Filter(column.name, "Equals", str(value)), Filter(column.name, "Does not equal", str(value)))
 
 
 @dataclass(frozen=True)
@@ -211,6 +231,31 @@ class Scope:
 class Table:
     headers: tuple[str, ...]
     rows: tuple[tuple, ...]
+    decimal_places: int | None = None
+
+    @property
+    def display_rows(self):
+        if self.decimal_places is None:
+            return self.rows
+        return tuple(
+            tuple(
+                f"{value:.{self.decimal_places}f}" if isinstance(value, (float, Decimal)) else value
+                for value in row
+            )
+            for row in self.rows
+        )
+
+
+@dataclass(frozen=True)
+class PreviewTable(Table):
+    temporal_text: tuple[tuple[int, tuple[str | None, ...]], ...] = ()
+
+    def filter_value(self, row, column):
+        # DuckDB's text form preserves nanoseconds and infinite dates that Python's temporal types lose.
+        for index, values in self.temporal_text:
+            if index == column:
+                return values[row]
+        return self.rows[row][column]
 
 
 @dataclass(frozen=True)
@@ -434,6 +479,8 @@ def _filter_predicate(con, source, rule):
             raise ValueError(f"{op} requires a text column. {column.name} is {column.data_type}.")
         if op == "Is empty":
             return f"{name} = ''", []
+        if op == "Is not empty":
+            return f"{name} <> ''", []
         function = "contains" if op == "Contains" else "starts_with"
         return f"{function}({name}, ?)", [rule.value]
     if op not in COMPARISONS:
@@ -473,12 +520,31 @@ def _row_count(con, scope, clause, params):
     return con.execute(f"SELECT COUNT(*) {clause}", params).fetchall()[0][0]
 
 
-def preview(con, scope):
+def preview(con, scope, sort_order=()):
     clause, params = _scoped_from(con, scope)
-    rows = con.execute(f"SELECT * {clause} LIMIT {PREVIEW_LIMIT}", params).fetchall()
+    ordering = []
+    seen = set()
+    for name, direction in sort_order:
+        scope.source.column(name)
+        if name in seen or direction not in ("ASC", "DESC"):
+            raise ValueError("Choose distinct sort columns and valid sort directions.")
+        seen.add(name)
+        ordering.append(f"analysis_source.{quote_ident(name)} {direction} NULLS LAST")
+    sort_sql = f" ORDER BY {', '.join(ordering)}" if ordering else ""
+
+    columns = scope.source.columns
+    temporal = [(index, column.name) for index, column in enumerate(columns) if column.category == "temporal"]
+    select = ["analysis_source.*"]
+    select.extend(f"CAST(analysis_source.{quote_ident(name)} AS VARCHAR)" for _, name in temporal)
+    values = con.execute(f"SELECT {', '.join(select)} {clause}{sort_sql} LIMIT {PREVIEW_LIMIT}", params).fetchall()
+    rows = tuple(row[:len(columns)] for row in values)
+    temporal_text = tuple(
+        (index, tuple(row[len(columns) + offset] for row in values))
+        for offset, (index, _) in enumerate(temporal)
+    )
     count = _row_count(con, scope, clause, params)
     scope.source.verify()
-    return count, Table(tuple(col.name for col in scope.source.columns), tuple(rows))
+    return count, PreviewTable(tuple(col.name for col in columns), rows, temporal_text=temporal_text)
 
 
 def _finite(column, *, as_double=False):
@@ -487,38 +553,108 @@ def _finite(column, *, as_double=False):
     return f"CASE WHEN isfinite({value}) THEN {value if as_double else name} END"
 
 
-def profile(con, scope):
+def _profile_aggregates(column, string_lengths):
+    name = quote_ident(column.name)
+    aggregates = {
+        "NULLs": f"COUNT(*) - COUNT({name})",
+        "Unique (Approx.)": f"LEAST(approx_count_distinct({name}), COUNT({name}))",
+        "Mode & Mode %": (
+            f"list_max(list_transform(map_entries(histogram({name})), "
+            "lambda entry: struct_pack(frequency := entry.value, value := entry.key)))"
+        ),
+        "Sample values": f"arg_min({name}, random(), 3)",
+    }
+    if column.category == "text":
+        aggregates["Blanks"] = f"COALESCE(COUNT_IF(regexp_matches({name}, '^\\s*$')), 0)"
+        if string_lengths:
+            length = f"length({name})"
+            aggregates.update({
+                "Min": f"MIN({length})", "Max": f"MAX({length})", "Mean": f"AVG({length})",
+                "Median (Approx.)": f"approx_quantile(CAST({length} AS DOUBLE), 0.5)",
+            })
+    elif column.numeric:
+        finite = _finite(column)
+        numeric = _finite(column, as_double=True)
+        aggregates.update({
+            "Zero count": f"COALESCE(COUNT_IF({name} = 0), 0)",
+            "Min": f"MIN({finite})", "Max": f"MAX({finite})", "Mean": f"AVG({numeric})",
+            "Median (Approx.)": f"approx_quantile({numeric}, 0.5)",
+        })
+    elif column.category == "temporal":
+        aggregates.update({"Min": f"MIN({name})", "Max": f"MAX({name})"})
+    return aggregates
+
+
+def _profile_percent(value, count):
+    if value == "-":
+        return value
+    percent = 100 * value / count if count else 0
+    return f"{percent:.4f}".rstrip("0").rstrip(".") + "%"
+
+
+def _profile_sample(value, column):
+    if isinstance(value, str) and not column.numeric:
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (float, Decimal)):
+        return f"{value:.4f}"
+    return str(value)
+
+
+def profile(con, scope, column_names=None, fields=PROFILE_FIELDS, string_lengths=False):
+    fields = tuple(fields)
+    columns = scope.source.columns if column_names is None else tuple(scope.source.column(name) for name in column_names)
+    if not columns or not fields:
+        raise ValueError("Select at least one profile row and one profile column.")
+    if len(set(fields)) != len(fields) or any(field not in PROFILE_FIELDS for field in fields):
+        raise ValueError("Choose valid, distinct profile columns.")
+    if len(set(column.name for column in columns)) != len(columns):
+        raise ValueError("Choose distinct source columns for the profile.")
+
     clause, params = _scoped_from(con, scope)
+    requested = tuple(dict.fromkeys(
+        PROFILE_PERCENT_COUNTS.get(field, field) for field in fields if field not in ("Column", "Type")
+    ))
     expressions = ["COUNT(*)"]
-    for column in scope.source.columns:
-        name = quote_ident(column.name)
-        expressions.extend((
-            f"COUNT(*) - COUNT({name})",
-            f"COALESCE(COUNT_IF({name} = ''), 0)" if column.category == "text" else "NULL",
-            f"approx_count_distinct({name})",
-        ))
-        if column.numeric:
-            finite = _finite(column)
-            numeric = _finite(column, as_double=True)
-            expressions.extend((
-                f"MIN({finite})", f"MAX({finite})", f"AVG({numeric})", f"approx_quantile({numeric}, 0.5)",
-                f"STDDEV_SAMP({numeric})", f"COUNT({name}) - COUNT({numeric})",
-            ))
-        elif column.category == "temporal":
-            expressions.extend((f"MIN({name})", f"MAX({name})", "NULL", "NULL", "NULL", "NULL"))
-        else:
-            expressions.extend(("NULL",) * 6)
+    for column in columns:
+        aggregates = _profile_aggregates(column, string_lengths)
+        expressions.extend(aggregates.get(field, "'-'") for field in requested)
+
     count, *values = con.execute(f"SELECT {', '.join(expressions)} {clause}", params).fetchall()[0]
-    rows = tuple(
-        (column.name, column.data_type, *values[index * 9:index * 9 + 9])
-        for index, column in enumerate(scope.source.columns)
-    )
+    rows = []
+    stride = len(requested)
+    for index, column in enumerate(columns):
+        statistics = dict(zip(requested, values[index * stride:(index + 1) * stride]))
+        statistics.update({"Column": column.name, "Type": column.data_type})
+        for field in fields:
+            if field in PROFILE_PERCENT_COUNTS:
+                statistics[field] = _profile_percent(statistics[PROFILE_PERCENT_COUNTS[field]], count)
+        mode = statistics.get("Mode & Mode %")
+        if mode is not None:
+            statistics["Mode & Mode %"] = (
+                f"{_profile_percent(mode['frequency'], count)} {_profile_sample(mode['value'], column)}"
+            )
+        samples = statistics.get("Sample values")
+        if samples is not None:
+            statistics["Sample values"] = ", ".join(_profile_sample(value, column) for value in samples)
+        rows.append(tuple(statistics[field] for field in fields))
+
+    notes = []
+    if any(field in PROFILE_PERCENT_COUNTS or field == "Mode & Mode %" for field in fields):
+        notes.append("Percentages use all rows in the active scope.")
+    if any(field in fields for field in ("Blanks", "Blank %")):
+        notes.append("Blanks include empty or whitespace-only text.")
+    if any(field in fields for field in ("Unique (Approx.)", "Unique % (Approx.)", "Mode & Mode %", "Sample values")):
+        notes.append("Unique counts, modes, and samples exclude NULL.")
+    if "Sample values" in fields:
+        notes.append("Samples show up to three random non-NULL values.")
+    if any(field in fields for field in ("Min", "Max", "Mean", "Median (Approx.)")):
+        notes.append("Numeric min, max, mean, and median exclude NaN and infinity.")
+        if string_lengths:
+            notes.append("Text min, max, mean, and median describe character lengths.")
     scope.source.verify()
     return Analysis(
         "Column profile", scope, count,
-        Table(("Column", "Type", "NULLs", "Empty strings", "Distinct (approx.)", "Min", "Max",
-               "Mean", "Median (approx.)", "Std. dev. (sample)", "Non-finite"), rows),
-        ("Distinct counts exclude NULL. Numeric statistics exclude NaN and infinity.",),
+        Table(fields, tuple(rows), decimal_places=4), tuple(notes),
     )
 
 

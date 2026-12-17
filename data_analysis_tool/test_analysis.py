@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 import gzip
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,8 +7,9 @@ import unittest
 
 import duckdb
 
-from .analysis import Filter, Scope, distribution, open_source, preview
+from .analysis import PROFILE_FIELDS, Filter, Scope, distribution, open_source, preview, profile, quick_filters
 from .filter_order import parse_filter_order
+from .reporting import make_section, write_report
 
 
 class AnalysisTest(unittest.TestCase):
@@ -65,6 +67,152 @@ class AnalysisTest(unittest.TestCase):
         result = distribution(self.con, scope, "value", bins=10)
         self.assertEqual(result.table.rows, tuple((i, i + 1, 1 if i < 9 else 2) for i in range(10)))
         self.assertEqual(result.chart.points, result.table.rows)
+
+    def test_profile_displays_four_decimal_places_and_inapplicable_statistics(self):
+        path = self.root / "profile.parquet"
+        self.con.execute(
+            """
+            COPY (SELECT 42 AS quantity, 1.234567::DOUBLE AS rate,
+                         123.456789::DECIMAL(12, 6) AS amount, '' AS label,
+                         DATE '2024-01-01' AS day, NULL::DOUBLE AS missing)
+            TO ? (FORMAT PARQUET)
+            """,
+            [str(path)],
+        )
+        source = open_source(self.con, path)
+        scope = Scope(source)
+        fields = ("Column", "Type", "NULLs", "Blanks", "Unique (Approx.)", "Zero count", "Min", "Max", "Mean", "Median (Approx.)")
+        result = profile(self.con, scope, fields=fields)
+        rows = {row[0]: row[2:] for row in result.table.display_rows}
+        self.assertEqual(rows["quantity"], (0, "-", 1, 0, 42, 42, "42.0000", "42.0000"))
+        self.assertEqual(rows["rate"], (0, "-", 1, 0, "1.2346", "1.2346", "1.2346", "1.2346"))
+        self.assertEqual(rows["amount"], (0, "-", 1, 0, "123.4568", "123.4568", "123.4568", "123.4568"))
+        self.assertEqual(rows["label"], (0, 1, 1, "-", "-", "-", "-", "-"))
+        self.assertEqual(rows["day"], (0, "-", 1, "-", date(2024, 1, 1), date(2024, 1, 1), "-", "-"))
+        self.assertEqual(rows["missing"], (1, "-", 0, 0, None, None, None, None))
+        self.assertEqual(result.table.rows[2][6], Decimal("123.456789"))
+
+        _, data = preview(self.con, scope)
+        self.assertEqual(data.display_rows, data.rows)
+        self.assertEqual(data.display_rows[0][1:3], (1.234567, Decimal("123.456789")))
+
+        destination = self.root / "report.html"
+        write_report(destination, source, "Profile", "", (make_section(result),))
+        html = destination.read_text(encoding="utf-8")
+        self.assertIn("<td>1.2346</td>", html)
+        self.assertIn("<td>-</td>", html)
+        self.assertIn("<td>(NULL)</td>", html)
+
+    def test_profile_selection_percentages_string_lengths_mode_and_samples(self):
+        path = self.root / "profile_selection.parquet"
+        self.con.execute(
+            """
+            COPY (SELECT * FROM (VALUES
+                (1, 0, 'Unknown'), (1, 1, 'Unknown'), (1, 0, '  '), (1, NULL, NULL),
+                (2, 999, 'excluded')
+            ) AS data(group_id, amount, label)) TO ? (FORMAT PARQUET)
+            """,
+            [str(path)],
+        )
+        source = open_source(self.con, path)
+        scope = Scope(source, (Filter("group_id", "Equals", "1"),))
+        fields = (
+            "Column", "Mode & Mode %", "NULL %", "Blank %", "Zero %", "Unique % (Approx.)",
+            "Min", "Max", "Mean", "Median (Approx.)", "Sample values",
+        )
+        result = profile(self.con, scope, ("label", "amount"), fields, True)
+        self.assertEqual(result.row_count, 4)
+        self.assertEqual(result.table.headers, fields)
+        label, amount = result.table.display_rows
+        self.assertEqual(label[:-1], ("label", '50% "Unknown"', "25%", "25%", "-", "50%", 2, 7, "5.3333", "7.0000"))
+        self.assertEqual(amount[:-1], ("amount", "50% 0", "25%", "-", "50%", "50%", 0, 1, "0.3333", "0.0000"))
+        self.assertCountEqual(label[-1].split(", "), ['"Unknown"', '"Unknown"', '"  "'])
+        self.assertCountEqual(amount[-1].split(", "), ["0", "0", "1"])
+        self.assertEqual(profile(self.con, scope).table.headers, PROFILE_FIELDS)
+
+        destination = self.root / "selected.html"
+        write_report(destination, source, "Profile", "", (make_section(result),))
+        html = destination.read_text(encoding="utf-8")
+        self.assertIn("<th scope='col'>Mode &amp; Mode %</th>", html)
+        self.assertNotIn("<th scope='col'>Type</th>", html)
+        self.assertNotIn("<td>group_id</td>", html)
+        self.assertNotIn("<td>excluded</td>", html)
+        self.assertLess(html.index("<td>label</td>"), html.index("<td>amount</td>"))
+
+    def test_profile_only_queries_selected_statistics(self):
+        path = self.root / "selected.csv"
+        path.write_text("one,two\n1,0\n2,2\n", encoding="utf-8")
+        source = open_source(self.con, path)
+        queries = []
+
+        class RecordingConnection:
+            def execute(inner_self, sql, params):
+                queries.append(sql)
+                return self.con.execute(sql, params)
+
+        result = profile(RecordingConnection(), Scope(source), ("two",), ("Zero %", "Column", "Zero count"))
+        self.assertEqual(result.table.rows, (("50%", "two", 1),))
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(queries[0].count("COUNT_IF"), 1)
+        projection = queries[0].split(" FROM ", 1)[0]
+        for omitted in ('"one"', "histogram(", "random()", "approx_quantile(", "approx_count_distinct("):
+            self.assertNotIn(omitted, projection)
+
+    def test_preview_sorts_all_matching_rows_in_selected_column_order(self):
+        path = self.root / "sorting.parquet"
+        self.con.execute(
+            """
+            COPY (SELECT i AS id, CASE WHEN i = 0 THEN NULL ELSE i % 3 END AS bucket,
+                         i % 2 AS keep FROM range(500) AS data(i)) TO ? (FORMAT PARQUET)
+            """, [str(path)],
+        )
+        source = open_source(self.con, path)
+        scope = Scope(source, (Filter("keep", "Equals", "0"),))
+        count, table = preview(self.con, scope, (("bucket", "ASC"), ("id", "DESC")))
+        self.assertEqual(count, 250)
+        expected = sorted(
+            [(i, i % 3 if i else None, 0) for i in range(0, 500, 2)],
+            key=lambda row: (row[1] is None, row[1], -row[0]),
+        )
+        self.assertEqual(table.rows, tuple(expected[:200]))
+        _, table = preview(self.con, scope, (("id", "DESC"), ("bucket", "ASC")))
+        self.assertEqual(table.rows[0], (498, 0, 0))
+        self.assertEqual(table.rows[-1][0], 100)
+        _, table = preview(self.con, Scope(source, (Filter("id", "At most", "6"),)), (("bucket", "DESC"), ("id", "ASC")))
+        self.assertEqual(tuple(row[0] for row in table.rows), (2, 5, 1, 4, 3, 6, 0))
+        for invalid in ((("id", "ASC"), ("id", "DESC")), (("id", "invalid"),), (("missing", "ASC"),)):
+            with self.subTest(order=invalid), self.assertRaises(ValueError):
+                preview(self.con, scope, invalid)
+
+    def test_quick_filters_use_cell_values_including_exact_temporal_values(self):
+        path = self.root / "quick_filters.parquet"
+        self.con.execute(
+            """
+            COPY (SELECT * FROM (VALUES
+                (1, 'O''Brien', 9007199254740993::BIGINT, TIMESTAMP_NS '2024-01-01 00:00:00.123456789', DATE 'infinity'),
+                (2, '', 9007199254740994, TIMESTAMP_NS '2024-01-01 00:00:00.123456788', DATE '9999-12-31'),
+                (3, NULL, NULL, NULL, NULL),
+                (4, ' ', 0, TIMESTAMP_NS '2024-01-01 00:00:00', DATE '2024-01-01')
+            ) AS data(id, label, number, stamp, day)) TO ? (FORMAT PARQUET)
+            """, [str(path)],
+        )
+        source = open_source(self.con, path)
+        _, table = preview(self.con, Scope(source), (("id", "ASC"),))
+        for row_index, column_index, expected_equal, expected_other in (
+            (0, 1, (1,), (2, 4)),
+            (1, 1, (2,), (1, 4)),
+            (2, 1, (3,), (1, 2, 4)),
+            (3, 1, (4,), (1, 2)),
+            (0, 2, (1,), (2, 4)),
+            (0, 3, (1,), (2, 4)),
+            (0, 4, (1,), (2, 4)),
+        ):
+            column = source.columns[column_index]
+            rules = quick_filters(column, table.filter_value(row_index, column_index))
+            for rule, expected in zip(rules, (expected_equal, expected_other)):
+                with self.subTest(rule=rule):
+                    filtered = preview(self.con, Scope(source, (rule,)), (("id", "ASC"),))[1]
+                    self.assertEqual(tuple(row[0] for row in filtered.rows), expected)
 
     def test_temporal_filters_compare_selected_parts_across_years(self):
         path = self.root / "dates.parquet"

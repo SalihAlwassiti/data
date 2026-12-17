@@ -128,7 +128,7 @@ def _render_section(section):
     head = "".join(f"<th scope='col'>{escape(name)}</th>" for name in result.table.headers)
     rows = "".join(
         "<tr>" + "".join(f"<td>{escape(display_value(value))}</td>" for value in row) + "</tr>"
-        for row in result.table.rows
+        for row in result.table.display_rows
     )
     if not rows:
         rows = f"<tr><td colspan='{len(result.table.headers)}'>No results for this selection.</td></tr>"
