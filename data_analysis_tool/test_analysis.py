@@ -7,7 +7,10 @@ import unittest
 
 import duckdb
 
-from .analysis import PROFILE_FIELDS, Filter, Scope, distribution, open_source, preview, profile, quick_filters
+from .analysis import (
+    PROFILE_FIELDS, Aggregation, Filter, Scope, distribution, group_limit, group_summary, open_source, preview, profile,
+    quick_filters,
+)
 from .filter_order import parse_filter_order
 from .reporting import make_section, write_report
 
@@ -213,6 +216,69 @@ class AnalysisTest(unittest.TestCase):
                 with self.subTest(rule=rule):
                     filtered = preview(self.con, Scope(source, (rule,)), (("id", "ASC"),))[1]
                     self.assertEqual(tuple(row[0] for row in filtered.rows), expected)
+
+    def test_multiple_group_columns_and_aggregation_pills_use_the_filtered_scope(self):
+        path = self.root / "aggregation.parquet"
+        self.con.execute(
+            """
+            COPY (SELECT * FROM (VALUES
+                ('East', 'A', 2.0::DOUBLE, 'x', DATE '2024-01-01', 1),
+                ('East', 'A', 4.0, NULL, DATE '2024-01-02', 1),
+                ('East', 'B', 8.0, 'label', DATE '2024-01-03', 1),
+                ('West', 'A', 5.0, 'x', DATE '2024-01-04', 1),
+                ('West', 'A', 'NaN'::DOUBLE, NULL, NULL, 1),
+                (NULL, 'B', NULL, NULL, NULL, 1),
+                ('East', 'A', 100.0, 'excluded', DATE '2024-01-05', 0)
+            ) AS data(region, category, amount, label, day, keep)) TO ? (FORMAT PARQUET)
+            """, [str(path)],
+        )
+        source = open_source(self.con, path)
+        scope = Scope(source, (Filter("keep", "Equals", "1"),))
+        rules = (
+            Aggregation(None, "Count rows"), Aggregation("amount", "Sum"), Aggregation("amount", "Average"),
+            Aggregation("label", "Count values"), Aggregation("day", "Minimum"),
+        )
+        result = group_summary(self.con, scope, ("region", "category"), rules)
+        self.assertEqual(result.row_count, 6)
+        self.assertEqual(result.table.headers, (
+            "region", "category", "Count rows", "Sum of amount", "Average of amount", "Count values of label", "Minimum of day",
+        ))
+        self.assertEqual(result.table.rows, (
+            ("East", "A", 2, 6.0, 3.0, 1, date(2024, 1, 1)),
+            ("East", "B", 1, 8.0, 8.0, 1, date(2024, 1, 3)),
+            ("West", "A", 2, 5.0, 5.0, 1, date(2024, 1, 4)),
+            (None, "B", 1, None, None, 0, None),
+        ))
+        sorted_result = group_summary(
+            self.con, scope, ("region", "category"), rules, 2, (("Count rows", "DESC"), ("Sum of amount", "ASC")),
+        )
+        self.assertEqual(sorted_result.table.rows, (result.table.rows[2], result.table.rows[0]))
+        self.assertEqual(sorted_result.row_count, 6)
+        self.assertIn("Showing 2 of 4 groups.", sorted_result.notes)
+        self.assertIsNone(sorted_result.chart)
+        destination = self.root / "aggregation.html"
+        write_report(destination, source, "Aggregations", "", (make_section(sorted_result),))
+        html = destination.read_text(encoding="utf-8")
+        self.assertIn("<th scope='col'>Sum of amount</th>", html)
+        self.assertNotIn("<img", html)
+        self.assertLess(html.index("<td>West</td>"), html.index("<td>East</td>"))
+
+    def test_aggregation_show_and_sort_before_limit(self):
+        path = self.root / "many_groups.parquet"
+        self.con.execute("COPY (SELECT i AS id, i AS amount FROM range(300) AS data(i)) TO ? (FORMAT PARQUET)", [str(path)])
+        scope = Scope(open_source(self.con, path))
+        rules = (Aggregation("amount", "Sum"),)
+        self.assertEqual(group_limit(""), 10)
+        self.assertEqual(group_limit(" 150 "), 150)
+        for invalid in ("0", "-1", "1.5", "abc", str(2**63)):
+            with self.assertRaises(ValueError):
+                group_limit(invalid)
+        default = group_summary(self.con, scope, ("id",), rules)
+        self.assertEqual(len(default.table.rows), 10)
+        top = group_summary(self.con, scope, ("id",), rules, 150, (("Sum of amount", "DESC"),))
+        self.assertEqual(len(top.table.rows), 150)
+        self.assertEqual(top.table.rows[0], (299, 299))
+        self.assertEqual(top.table.rows[-1], (150, 150))
 
     def test_temporal_filters_compare_selected_parts_across_years(self):
         path = self.root / "dates.parquet"

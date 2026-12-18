@@ -73,7 +73,7 @@ DATASETS = [
     ("Parquet", "*.parquet"),
     ("Delimited text", "*.csv *.tsv *.csv.gz *.tsv.gz"),
 ]
-TAB_NAMES = ("Data", "Profile", "Groups", "Distribution", "Correlation", "Report")
+TAB_NAMES = ("Data", "Profile", "Aggregations", "Distribution", "Correlation", "Report")
 FILTER_PILL_BG = "#26262A"
 FILTER_PILL_BORDER = "#38383E"
 FILTER_PILL_HOVER = "#323238"
@@ -87,6 +87,16 @@ def _configure_changed(widget, **options):
     changes = {key: value for key, value in options.items() if widget.cget(key) != value}
     if changes:
         widget.configure(**changes)
+
+
+def _cycle_sort_order(sort_order, name):
+    order = dict(sort_order)
+    current = order.get(name)
+    if current == "DESC":
+        del order[name]
+    else:
+        order[name] = "DESC" if current == "ASC" else "ASC"
+    return tuple(order.items())
 
 
 def _set_button_state(button, state, *, primary=False, active=False):
@@ -1381,19 +1391,62 @@ class ProfileSelectionDialog(ctk.CTkToplevel):
             self.destroy()
 
 
-class FilterBar(ScrollableList):
-    def __init__(self, master, on_change):
+class PillList(ScrollableList):
+    def __init__(self, master):
         super().__init__(master, height=76)
+        self.pills = []
+        self.layout_job = None
+        self.inner.bind("<Configure>", self.queue_layout, add="+")
+
+    def queue_layout(self, _event=None):
+        if self.layout_job is None:
+            self.layout_job = self.after_idle(self._layout)
+
+    def _fit_pill(self, pill, room):
+        pass
+
+    def _layout(self):
+        self.layout_job = None
+        width = self.inner.winfo_width()
+        x = y = 4
+        row_height = 0
+        room = width - 8
+        for pill in self.pills:
+            self._fit_pill(pill, room)
+            pill_width = pill.winfo_reqwidth()
+            if x > 4 and x + pill_width + 4 > width:
+                x, y, row_height = 4, y + row_height + 6, 0
+            tk.Place.place_configure(pill, x=x, y=y)
+            x += pill_width + 6
+            row_height = max(row_height, pill.winfo_reqheight())
+        height = y + row_height + 4
+        self.inner.configure(height=height)
+        self.canvas.configure(scrollregion=(0, 0, width, height))
+
+    def reveal(self, widget):
+        self.update_idletasks()
+        top = self.canvas.canvasy(0)
+        viewport = self.canvas.winfo_height()
+        start = widget.winfo_rooty() - self.inner.winfo_rooty()
+        end = start + widget.winfo_height()
+        content_height = max(1, self.inner.winfo_height())
+        if start < top:
+            self.canvas.yview_moveto(start / content_height)
+        elif end > top + viewport:
+            self.canvas.yview_moveto((end - viewport + 12) / content_height)
+        self.update_idletasks()
+
+
+class FilterBar(PillList):
+    def __init__(self, master, on_change):
+        super().__init__(master)
         self.on_change = on_change
         self.columns = {}
-        self.pills = []
         self.next_number = 1
         self.order = None
         self.picker = None
         self.picker_pill = None
         self.editing_pill = None
-        self.layout_job = None
-        self.inner.bind("<Configure>", self.queue_layout, add="+")
         self.winfo_toplevel().bind("<Button-1>", self._outside_click, add="+")
 
     def set_columns(self, columns):
@@ -1497,19 +1550,6 @@ class FilterBar(ScrollableList):
             self.reveal(pill)
             pill.focus_value()
 
-    def reveal(self, widget):
-        self.update_idletasks()
-        top = self.canvas.canvasy(0)
-        viewport = self.canvas.winfo_height()
-        start = widget.winfo_rooty() - self.inner.winfo_rooty()
-        end = start + widget.winfo_height()
-        content_height = max(1, self.inner.winfo_height())
-        if start < top:
-            self.canvas.yview_moveto(start / content_height)
-        elif end > top + viewport:
-            self.canvas.yview_moveto((end - viewport + 12) / content_height)
-        self.update_idletasks()
-
     def remove(self, pill):
         if self.picker_pill is pill:
             self.dismiss_picker(cleanup=False)
@@ -1578,28 +1618,156 @@ class FilterBar(ScrollableList):
             if str(self.focus_get()).startswith(f"{pill.entry}."):
                 self.winfo_toplevel().focus_set()
 
-    def queue_layout(self, _event=None):
-        if self.layout_job is None:
-            self.layout_job = self.after_idle(self._layout)
+    def _fit_pill(self, pill, room):
+        if not pill.unary:
+            pill.size_value(room)
 
-    def _layout(self):
-        self.layout_job = None
-        width = self.inner.winfo_width()
-        x = y = 4
-        row_height = 0
-        room = width - 8
+
+class AggregationPill(ctk.CTkFrame):
+    def __init__(self, bar, column, number):
+        super().__init__(bar.inner, fg_color=FILTER_PILL_BG, corner_radius=6, border_width=1, border_color=FILTER_PILL_BORDER)
+        self.bar = bar
+        self.column = column
+        self.method = analysis.aggregation_methods(column)[0]
+        font_size = round(self._apply_widget_scaling(FILTER_FONT[1]))
+        self.text_font = tkfont.Font(root=self, family=FILTER_FONT[0], size=-font_size)
+        ctk.CTkLabel(self, text=str(number), width=22, font=("Segoe UI", 10), text_color=FILTER_OPERATOR_TEXT).pack(
+            side="left", padx=4, pady=3,
+        )
+        self.column_button = self._segment(lambda: bar.pick_column(self.column_button, self.set_column, selected=self.column), FILTER_COLUMN_TEXT)
+        self.method_button = self._segment(lambda: bar.pick_method(self), FILTER_OPERATOR_TEXT)
+        self.remove_button = self._segment(lambda: bar.remove(self), FILTER_OPERATOR_TEXT)
+        self.remove_button.configure(text="×", width=28)
+        add_hover_tip(self.column_button, lambda: f"{self.column.name} ({self.column.data_type})" if self.column else "All rows")
+        self.refresh()
+
+    def _segment(self, command, color):
+        tk.Frame(self, width=1, bg=FILTER_PILL_BORDER).pack(side="left", fill="y", pady=1)
+        button = ctk.CTkButton(
+            self, text="", command=command, font=FILTER_FONT, width=28, height=30, border_spacing=5,
+            corner_radius=0, fg_color=FILTER_PILL_BG, hover_color=FILTER_PILL_HOVER,
+            text_color=color, text_color_disabled=TEXT_DISABLED_DIM,
+        )
+        button.pack(side="left", pady=3)
+        return button
+
+    def refresh(self):
+        name = self.column.name if self.column is not None else "All rows"
+        label = f"{name[:19]}…" if len(name) > 20 else name
+        for button, text in ((self.column_button, label), (self.method_button, self.method)):
+            width = round(self._reverse_widget_scaling(self.text_font.measure(text))) + 22
+            button.configure(text=text, width=width)
+        self.bar.queue_layout()
+
+    def set_column(self, column):
+        if column != self.column:
+            self.column = column
+            methods = analysis.aggregation_methods(column)
+            if self.method not in methods:
+                self.method = methods[0]
+            self.refresh()
+            self.bar.on_change()
+
+    def set_method(self, method):
+        if method != self.method:
+            self.method = method
+            self.refresh()
+            self.bar.on_change()
+
+    def rule(self):
+        return analysis.Aggregation(self.column.name if self.column is not None else None, self.method)
+
+    def set_enabled(self, enabled):
+        state = "normal" if enabled else "disabled"
+        for button in (self.column_button, self.method_button, self.remove_button):
+            _configure_changed(button, state=state)
+
+
+class AggregationBar(PillList):
+    def __init__(self, master, on_change):
+        super().__init__(master)
+        self.on_change = on_change
+        self.columns = {}
+        self.next_number = 1
+        self.picker = None
+        self.winfo_toplevel().bind("<Button-1>", self._outside_click, add="+")
+
+    def set_columns(self, columns):
+        self.dismiss_picker()
         for pill in self.pills:
-            if not pill.unary:
-                pill.size_value(room)
-            pill_width = pill.winfo_reqwidth()
-            if x > 4 and x + pill_width + 4 > width:
-                x, y, row_height = 4, y + row_height + 6, 0
-            tk.Place.place_configure(pill, x=x, y=y)
-            x += pill_width + 6
-            row_height = max(row_height, pill.winfo_reqheight())
-        height = y + row_height + 4
-        self.inner.configure(height=height)
-        self.canvas.configure(scrollregion=(0, 0, width, height))
+            pill.destroy()
+        self.pills.clear()
+        self.columns = {column.name: column for column in columns}
+        self.next_number = 1
+        if columns:
+            self._append(None)
+        self.queue_layout()
+
+    def set_enabled(self, enabled):
+        if not enabled:
+            self.dismiss_picker()
+        for pill in self.pills:
+            pill.set_enabled(enabled)
+
+    def rules(self):
+        return tuple(pill.rule() for pill in self.pills)
+
+    def _append(self, column):
+        pill = AggregationPill(self, column, self.next_number)
+        self.next_number += 1
+        self.pills.append(pill)
+        self.queue_layout()
+        return pill
+
+    def add(self, column):
+        pill = self._append(column)
+        self.on_change()
+        self.after_idle(lambda: self._focus_new(pill))
+
+    def _focus_new(self, pill):
+        if pill in self.pills:
+            self.reveal(pill)
+            if pill.method_button.cget("state") == "normal" and len(analysis.aggregation_methods(pill.column)) > 1:
+                self.pick_method(pill)
+
+    def remove(self, pill):
+        self.dismiss_picker()
+        self.pills.remove(pill)
+        pill.destroy()
+        self.queue_layout()
+        self.on_change()
+
+    def pick_column(self, anchor, choose, *, selected=None):
+        choices = (None, *self.columns)
+        self._pick(
+            anchor, choices, lambda name: choose(self.columns.get(name)), searchable=True,
+            selected=selected.name if selected is not None else None,
+            label=lambda name: "All rows (Count rows)" if name is None else name,
+        )
+
+    def pick_method(self, pill):
+        self._pick(pill.method_button, analysis.aggregation_methods(pill.column), pill.set_method, selected=pill.method)
+
+    def _pick(self, anchor, choices, choose, **options):
+        self.dismiss_picker()
+
+        def selected(choice):
+            self.dismiss_picker()
+            choose(choice)
+
+        self.picker = FilterPicker(anchor, choices, selected, self.dismiss_picker, **options)
+
+    def dismiss_picker(self):
+        if self.picker is not None:
+            picker, self.picker = self.picker, None
+            picker.destroy()
+
+    def _outside_click(self, event):
+        if self.picker is not None:
+            anchor = str(self.picker.anchor)
+            widget = str(event.widget)
+            if widget != anchor and not widget.startswith(f"{anchor}."):
+                self.dismiss_picker()
 
 
 class AnalysisPage:
@@ -1607,7 +1775,7 @@ class AnalysisPage:
 
     def __init__(
         self, app, parent, title, subtitle, run_label, run_command, *,
-        requirement="source", run_width=132, chart=False,
+        requirement="source", run_width=132, chart=False, table_title=None, on_sort=None, on_clear_sort=None,
     ):
         self.app = app
         self.section = None
@@ -1665,12 +1833,20 @@ class AnalysisPage:
         table_header = ctk.CTkFrame(table_card, fg_color="transparent")
         table_header.pack(fill="x", padx=12, pady=(8, 2))
         ctk.CTkLabel(
-            table_header, text=table_heading, font=("Segoe UI", 12, "bold"), text_color=TEXT_SECTION, anchor="w",
+            table_header, text=table_title or table_heading, font=("Segoe UI", 12, "bold"), text_color=TEXT_SECTION, anchor="w",
         ).pack(side="left")
         self.detail_title = ctk.CTkLabel(
             table_header, text="", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY, anchor="w",
         )
         self.detail_title.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        if on_sort is not None:
+            self.clear_sort_button = _create_button(
+                table_header, "Clear sort", on_clear_sort, width=86, height=26, state="disabled",
+            )
+            self.clear_sort_button.pack(side="right", padx=(8, 0))
+            ctk.CTkLabel(
+                table_header, text="Click headers to sort", font=("Segoe UI", 11), text_color=TEXT_SECONDARY,
+            ).pack(side="right")
 
         self.detail = ctk.CTkLabel(
             table_card, text="", font=("Segoe UI", 11), text_color=TEXT_SECONDARY, anchor="w", justify="left",
@@ -1678,7 +1854,7 @@ class AnalysisPage:
         self.detail.pack(fill="x", padx=12, pady=(0, 6))
         self.detail.bind("<Configure>", self._wrap_detail)
 
-        self.table = ResultGrid(table_card)
+        self.table = ResultGrid(table_card, on_sort=on_sort)
         self.table.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.clear()
 
@@ -1697,14 +1873,14 @@ class AnalysisPage:
         if self.chart is not None:
             self.chart.show(None, empty_message="Run an analysis to preview the chart.")
 
-    def show(self, payload):
+    def show(self, payload, *, sort_order=(), preserve_horizontal=False):
         section, preview_image = payload
         self.section = section
         self.preview_image = preview_image
         result = section.analysis
         self.detail_title.configure(text=f"{result.title}  |  {result.row_count:,} rows analyzed")
         self.detail.configure(text=" ".join(result.notes))
-        self.table.show(result.table)
+        self.table.show(result.table, sort_order=sort_order, preserve_horizontal=preserve_horizontal)
         if self.chart is not None:
             empty_msg = "No chartable rows in the current result." if section.image is None else ""
             self.chart.show(preview_image, empty_message=empty_msg)
@@ -1784,7 +1960,7 @@ class AnalysisApp:
                 nav_tray,
                 text=name,
                 height=28,
-                width=98 if name != "Distribution" else 110,
+                width=110 if name in ("Distribution", "Aggregations") else 98,
                 corner_radius=5,
                 border_width=0,
                 font=("Segoe UI", 12),
@@ -1867,6 +2043,8 @@ class AnalysisApp:
         self.update_controls()
 
     def select_tab(self, name):
+        if name != "Aggregations" and self.current_tab == "Aggregations":
+            self.aggregation_bar.dismiss_picker()
         if name != "Data" and self.current_tab == "Data":
             self.filter_bar.dismiss_picker()
             if self.filter_bar.editing_pill is not None:
@@ -2015,39 +2193,44 @@ class AnalysisApp:
         add_hover_tip(self.profile_fields_button, "Choose and reorder the profile statistics included in the table and report.")
         self._update_profile_selection_labels()
 
-        self.groups_page = AnalysisPage(
+        self.aggregation_groups = ()
+        self.aggregation_sort = ()
+        self.requested_aggregation_sort = ()
+        self.aggregation_sorting = False
+        self.aggregation_limit = tk.StringVar(self.root, value=str(analysis.DEFAULT_GROUP_LIMIT))
+        self.aggregations_page = AnalysisPage(
             self,
-            self.tab_frames["Groups"],
-            "Group Summary",
-            "Aggregate metrics and calendar trends across the active scope",
+            self.tab_frames["Aggregations"],
+            "Aggregations",
+            "Group rows and calculate multiple statistics across the active scope",
             "Summarize",
-            self.run_groups,
-            requirement="groups",
+            self.run_aggregations,
+            requirement="aggregations",
             run_width=112,
-            chart=True,
+            table_title="Aggregation Results", on_sort=self.cycle_aggregation_sort, on_clear_sort=self.clear_aggregation_sort,
         )
-        row1 = ctk.CTkFrame(self.groups_page.controls, fg_color="transparent")
+        controls = self.aggregations_page.controls
+        row1 = ctk.CTkFrame(controls, fg_color="transparent")
         row1.pack(fill="x", pady=(0, 6))
-        self.group = self.select(
-            row1, "Group by:", width=185, requirement="groups",
-            command=lambda _choice: self._group_fields(),
+        ctk.CTkLabel(row1, text="Group by:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY).pack(side="left", padx=(0, 6))
+        self.group_button = self.button(row1, "Select columns", self.choose_aggregation_groups, width=224, requirement="group_columns")
+        add_hover_tip(self.group_button, lambda: ", ".join(self.aggregation_groups))
+        ctk.CTkLabel(row1, text="Show:", font=("Segoe UI", 11, "bold"), text_color=TEXT_PRIMARY).pack(side="left", padx=(8, 6))
+        self.group_limit = ctk.CTkEntry(
+            row1, width=82, height=28, corner_radius=6, border_width=1, font=("Segoe UI", 12),
+            fg_color=BG_INPUT, border_color=BORDER_INPUT, text_color=TEXT_PRIMARY,
+            textvariable=self.aggregation_limit,
         )
-        self.method = self.select(
-            row1, "Statistic:", analysis.METHODS, width=140, requirement="groups",
-            command=lambda _choice: self._group_fields(),
+        self.group_limit.pack(side="left")
+        self.actions.append((self.group_limit, "entry", "source", False))
+        add_hover_tip(self.group_limit, "Enter the number of groups to show. Blank defaults to 10.")
+        self.aggregation_add_button = self.button(
+            row1, "+ Aggregation", lambda: self.aggregation_bar.pick_column(self.aggregation_add_button, self.aggregation_bar.add),
+            width=118, primary=True, padx=(12, 0),
         )
-        self.measure = self.select(row1, "Measure:", width=185, requirement="measure", padx=(0, 0))
-
-        row2 = ctk.CTkFrame(self.groups_page.controls, fg_color="transparent")
-        row2.pack(fill="x")
-        self.period = self.select(
-            row2, "Date grouping:", analysis.PERIODS, width=124, requirement="period",
-            tooltip="Calendar bucket when grouping by a date or timestamp column.",
-        )
-        self.group_order = self.select(row2, "Sort by:", analysis.ORDERS, width=155, requirement="groups")
-        self.group_limit = self.select(
-            row2, "Show:", ("20", "5", "10", "50", "100"), width=82, requirement="groups", padx=(0, 0),
-        )
+        self.aggregation_bar = AggregationBar(controls, self._aggregation_settings_changed)
+        self.aggregation_bar.pack(fill="x")
+        self.aggregation_limit.trace_add("write", lambda *_: self._aggregation_settings_changed(reset_sort=False))
 
         self.distribution_page = AnalysisPage(
             self,
@@ -2081,7 +2264,7 @@ class AnalysisApp:
         self.x = self.select(corr_controls, "X column:", width=220, requirement="pair")
         self.y = self.select(corr_controls, "Y column:", width=220, requirement="pair", padx=(0, 0))
 
-        self.pages = (self.profile_page, self.groups_page, self.distribution_page, self.correlation_page)
+        self.pages = (self.profile_page, self.aggregations_page, self.distribution_page, self.correlation_page)
 
     def _build_report(self, parent):
         # Top Card: Report Details
@@ -2188,8 +2371,6 @@ class AnalysisApp:
         busy = working or self.filter_after is not None
         columns = self.source.columns if self.source else ()
         numeric = sum(col.numeric for col in columns)
-        method = self.method.get()
-        group = next((col for col in columns if col.name == self.group.get()), None)
         has_selection = (
             self.selected_section is not None and 0 <= self.selected_section < len(self.sections)
         )
@@ -2197,9 +2378,8 @@ class AnalysisApp:
             "always": True,
             "source": bool(columns),
             "profile": bool(columns and self.profile_rows and self.profile_fields),
-            "groups": group is not None,
-            "measure": group is not None and method != "Count rows",
-            "period": bool(group and group.calendar),
+            "group_columns": any(col.scalar for col in columns),
+            "aggregations": bool(self.aggregation_groups and self.aggregation_bar.pills),
             "numeric": numeric > 0,
             "pair": numeric > 1,
             "report": bool(self.sections),
@@ -2215,6 +2395,15 @@ class AnalysisApp:
                 _set_option_menu_state(control, state)
 
         _configure_changed(self.profile_lengths_checkbox, state="normal" if columns and not busy else "disabled")
+        self.aggregation_bar.set_enabled(bool(columns and not busy))
+        aggregation_sort_enabled = self.aggregations_page.section is not None and (
+            not busy or (self.aggregation_sorting and working and not self.active.cancelled.is_set())
+        )
+        self.aggregations_page.table.set_actions_enabled(aggregation_sort_enabled)
+        _set_button_state(
+            self.aggregations_page.clear_sort_button,
+            "normal" if aggregation_sort_enabled and self.requested_aggregation_sort else "disabled",
+        )
 
         notes_state = "normal" if bool(columns) and not busy else "disabled"
         if str(self.notes._textbox.cget("state")) != notes_state:
@@ -2396,13 +2585,14 @@ class AnalysisApp:
             text=f"{self.source.path.name}  ({self.source.row_count:,} total rows, {len(columns):,} cols)",
             text_color=TEXT_PRIMARY,
         )
-        self._fill(self.group, (col.name for col in columns if col.scalar))
+        self.aggregation_groups = tuple(col.name for col in columns if col.scalar)[:1]
+        self.aggregation_sort = self.requested_aggregation_sort = ()
+        self.aggregation_bar.set_columns(columns)
+        self._update_aggregation_group_label()
         numeric = tuple(col.name for col in columns if col.numeric)
-        self._fill(self.method, analysis.METHODS if numeric else analysis.METHODS[:2], retain=True)
         self._fill(self.distribution_field, numeric)
         self._fill(self.x, numeric)
         self._fill(self.y, numeric, index=1)
-        self._group_fields()
         self._show_scope(scope, result)
         self.select_tab("Data")
 
@@ -2469,13 +2659,7 @@ class AnalysisApp:
         self.filter_bar.dismiss_picker()
         if self.filter_bar.editing_pill is not None:
             self.filter_bar.finish_edit(self.filter_bar.editing_pill)
-        order = dict(self.requested_sort)
-        current = order.get(name)
-        if current == "DESC":
-            del order[name]
-        else:
-            order[name] = "DESC" if current == "ASC" else "ASC"
-        self.requested_sort = tuple(order.items())
+        self.requested_sort = _cycle_sort_order(self.requested_sort, name)
         self.filters_changed()
         self.update_controls()
 
@@ -2557,18 +2741,6 @@ class AnalysisApp:
             on_failure=lambda error, cancelled: finish(error=error, cancelled=cancelled),
         )
 
-    def _group_fields(self):
-        if self.source is None:
-            return
-        measure_options = self.source.columns
-        if self.method.get() not in ("Count rows", "Count values"):
-            measure_options = [col for col in measure_options if col.numeric]
-        self._fill(self.measure, (col.name for col in measure_options), retain=True)
-        group = next((col for col in self.source.columns if col.name == self.group.get()), None)
-        if not group or not group.calendar:
-            self.period.set("As stored")
-        self.update_controls()
-
     def run_page(self, page, analyze, *args):
         if self.scope is None:
             return
@@ -2622,16 +2794,88 @@ class AnalysisApp:
             self.profile_page, analysis.profile, self.profile_rows, self.profile_fields, self.profile_string_lengths.get(),
         )
 
-    def run_groups(self):
-        self.run_page(
-            self.groups_page,
-            analysis.group_summary,
-            self.group.get(),
-            self.method.get(),
-            self.measure.get(),
-            self.period.get(),
-            self.group_order.get(),
-            int(self.group_limit.get()),
+    def _update_aggregation_group_label(self):
+        label = ", ".join(self.aggregation_groups)
+        if len(label) > 27:
+            label = f"{label[:24]}… ({len(self.aggregation_groups)})"
+        self.group_button.configure(text=label or "Select columns")
+
+    def choose_aggregation_groups(self):
+        self.aggregation_bar.dismiss_picker()
+
+        def apply(selected):
+            if selected != self.aggregation_groups:
+                self.aggregation_groups = selected
+                self._aggregation_settings_changed()
+
+        ProfileSelectionDialog(
+            self.root, "Group by — source columns", tuple(col.name for col in self.source.columns if col.scalar),
+            self.aggregation_groups, apply, searchable=True,
+        )
+
+    def _aggregation_settings_changed(self, *, reset_sort=True):
+        self._update_aggregation_group_label()
+        if reset_sort:
+            self.aggregation_sort = self.requested_aggregation_sort = ()
+        self.aggregations_page.clear()
+        self.update_controls()
+
+    def run_aggregations(self):
+        self._run_aggregations()
+
+    def cycle_aggregation_sort(self, name):
+        if self.aggregations_page.table.actions_enabled:
+            self.requested_aggregation_sort = _cycle_sort_order(self.requested_aggregation_sort, name)
+            self._run_aggregations(sort_only=True)
+            self.update_controls()
+
+    def clear_aggregation_sort(self):
+        self.requested_aggregation_sort = ()
+        self._run_aggregations(sort_only=True)
+        self.update_controls()
+
+    def _run_aggregations(self, *, sort_only=False):
+        if self.scope is None or self.active is not None:
+            return
+        self.aggregation_bar.dismiss_picker()
+        try:
+            limit = analysis.group_limit(self.aggregation_limit.get())
+        except ValueError as error:
+            self.status.configure(text=str(error), text_color=STATUS_ERR)
+            self.group_limit.focus_set()
+            return
+        scope = self.scope
+        groups = self.aggregation_groups
+        rules = self.aggregation_bar.rules()
+        sort_order = self.requested_aggregation_sort
+        self.aggregation_sorting = sort_only
+
+        def work(con):
+            return make_section(analysis.group_summary(con, scope, groups, rules, limit, sort_order))
+
+        def finish(section=None, elapsed=0, error=None, cancelled=False):
+            self.aggregation_sorting = False
+            if cancelled:
+                self.requested_aggregation_sort = self.aggregation_sort
+                self.status.configure(text="Aggregation cancelled.", text_color=TEXT_SECONDARY)
+            elif self.requested_aggregation_sort != sort_order:
+                if self.requested_aggregation_sort != self.aggregation_sort:
+                    self._run_aggregations(sort_only=True)
+                else:
+                    self.status.configure(text="Aggregation results up to date.", text_color=STATUS_SECONDARY)
+            elif error is not None:
+                self.requested_aggregation_sort = self.aggregation_sort
+                self.status.configure(text=f"Aggregation failed: {error}", text_color=STATUS_ERR)
+                messagebox.showerror("Data Analysis Tool", str(error), parent=self.root)
+            else:
+                self.aggregation_sort = sort_order
+                self.aggregations_page.show((section, None), sort_order=sort_order, preserve_horizontal=sort_only)
+                self.status.configure(text=f"Completed in {format_duration(elapsed)}.", text_color=STATUS_OK)
+
+        self._start(
+            "Sorting aggregations..." if sort_only else "Calculating aggregations...", work,
+            lambda section, elapsed: finish(section=section, elapsed=elapsed),
+            on_failure=lambda error, cancelled: finish(error=error, cancelled=cancelled),
         )
 
     def run_distribution(self):

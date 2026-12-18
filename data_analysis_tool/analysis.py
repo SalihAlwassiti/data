@@ -15,7 +15,7 @@ import duckdb
 
 from data_cleaning_tool.duckdb_queries import (
     classify_data_type, csv_numeric_loss, csv_relation_sql, escape_duckdb_glob, infer_csv_schema,
-    is_numeric_category, quote_ident, quote_literal,
+    is_numeric_category, make_unique_alias, quote_ident, quote_literal,
 )
 from csv_to_parquet_tool.csv_preview import detect_delimiter
 from .filter_order import FilterOrder, combine, filter_numbers, map_filter_order, render_filter_order
@@ -40,8 +40,7 @@ PART_FORMATS = {
     "Hour": ("HH", 0, 23), "Minute": ("mm", 0, 59), "Second": ("ss", 0, 59),
 }
 METHODS = ("Count rows", "Count values", "Sum", "Average", "Minimum", "Maximum")
-PERIODS = ("As stored", "Day", "Week", "Month", "Year")
-ORDERS = ("Highest value", "Lowest value", "Group ascending")
+DEFAULT_GROUP_LIMIT = 10
 PREVIEW_LIMIT = 200
 SCATTER_LIMIT = 1_000
 PROFILE_FIELDS = (
@@ -106,10 +105,6 @@ class Column:
     @property
     def scalar(self):
         return self.numeric or self.category in ("text", "temporal", "boolean")
-
-    @property
-    def calendar(self):
-        return self.data_type.upper().startswith(("DATE", "TIMESTAMP"))
 
     @property
     def temporal_parts(self):
@@ -658,60 +653,92 @@ def profile(con, scope, column_names=None, fields=PROFILE_FIELDS, string_lengths
     )
 
 
-def group_summary(con, scope, group_name, method, measure_name=None, period="As stored", order="Highest value", limit=20):
-    group = scope.source.column(group_name)
-    if not group.scalar:
-        raise ValueError("Choose a text, numeric, Boolean, or temporal group column.")
-    if method not in METHODS or period not in PERIODS or order not in ORDERS or not 1 <= limit <= 100:
-        raise ValueError("Choose a supported summary method, sort order, and result limit.")
-    if period != "As stored" and not group.calendar:
-        raise ValueError("Calendar grouping requires a date or timestamp column.")
+@dataclass(frozen=True)
+class Aggregation:
+    column: str | None
+    method: str
 
-    key = quote_ident(group.name)
-    if period != "As stored":
-        key = f"date_trunc('{period.lower()}', {key})"
-    if method == "Count rows":
-        aggregate = "COUNT(*)"
-        metric = method
-    else:
-        measure = scope.source.column(measure_name)
-        metric = f"{method} of {measure.name}"
-        if method == "Count values":
-            aggregate = f"COUNT({quote_ident(measure.name)})"
+
+def aggregation_methods(column):
+    if column is None:
+        return ("Count rows",)
+    if column.numeric:
+        return METHODS[1:]
+    if column.scalar:
+        return ("Count values", "Minimum", "Maximum")
+    return ("Count values",)
+
+
+def group_limit(text):
+    try:
+        limit = int(text.strip()) if text.strip() else DEFAULT_GROUP_LIMIT
+    except ValueError as exc:
+        raise ValueError("Enter a positive whole number for Show.") from exc
+    if not 1 <= limit <= 2**63 - 1:
+        raise ValueError("Enter a positive whole number for Show.")
+    return limit
+
+
+def group_summary(con, scope, group_names, aggregations, limit=DEFAULT_GROUP_LIMIT, sort_order=()):
+    group_names = tuple(group_names)
+    aggregations = tuple(aggregations)
+    groups = tuple(scope.source.column(name) for name in group_names)
+    if not groups or not all(group.scalar for group in groups) or len(set(group_names)) != len(groups):
+        raise ValueError("Choose one or more distinct text, numeric, Boolean, or temporal group columns.")
+    if not aggregations:
+        raise ValueError("Add at least one aggregation.")
+    if not isinstance(limit, int) or not 1 <= limit <= 2**63 - 1:
+        raise ValueError("Enter a positive whole number for Show.")
+
+    headers = [group.name for group in groups]
+    expressions = [quote_ident(group.name) for group in groups]
+    numeric_statistics = False
+    for aggregation in aggregations:
+        column = scope.source.column(aggregation.column) if aggregation.column is not None else None
+        method = aggregation.method
+        if method not in aggregation_methods(column):
+            raise ValueError(f"Choose a supported aggregation for {aggregation.column or 'all rows'}.")
+        if method == "Count rows":
+            expression, label = "COUNT(*)", method
         else:
-            if not measure.numeric:
-                raise ValueError(f"{method} requires a numeric measure.")
-            function = {"Sum": "SUM", "Average": "AVG", "Minimum": "MIN", "Maximum": "MAX"}[method]
-            aggregate = f"{function}({_finite(measure)})"
+            label = f"{method} of {column.name}"
+            name = quote_ident(column.name)
+            if method == "Count values":
+                expression = f"COUNT({name})"
+            else:
+                function = {"Sum": "SUM", "Average": "AVG", "Minimum": "MIN", "Maximum": "MAX"}[method]
+                value = _finite(column) if column.numeric else name
+                numeric_statistics = numeric_statistics or column.numeric
+                expression = f"{function}({value})"
+        headers.append(make_unique_alias(label, headers))
+        expressions.append(expression)
 
+    group_positions = tuple(range(1, len(groups) + 1))
+    seen = set()
+    ordering = []
+    for name, direction in sort_order:
+        if name not in headers or name in seen or direction not in ("ASC", "DESC"):
+            raise ValueError("Choose distinct result columns and valid sort directions.")
+        seen.add(name)
+        ordering.append(f"{headers.index(name) + 1} {direction} NULLS LAST")
+    ordering.extend(f"{position} ASC NULLS LAST" for position in group_positions if headers[position - 1] not in seen)
+    group_by = ", ".join(map(str, group_positions))
     clause, params = _scoped_from(con, scope)
-    sorting = {
-        "Highest value": "metric_value DESC NULLS LAST, group_key ASC NULLS LAST",
-        "Lowest value": "metric_value ASC NULLS LAST, group_key ASC NULLS LAST",
-        "Group ascending": "group_key ASC NULLS LAST",
-    }[order]
     result = con.execute(
-        f"SELECT {key} AS group_key, COUNT(*) AS group_rows, {aggregate} AS metric_value, "
-        f"COUNT(*) OVER () AS group_count, SUM(COUNT(*)) OVER () AS scope_rows "
-        f"{clause} GROUP BY 1 ORDER BY {sorting} LIMIT {int(limit)}", params,
+        f"SELECT {', '.join(expressions)}, COUNT(*) OVER (), SUM(COUNT(*)) OVER () "
+        f"{clause} GROUP BY {group_by} ORDER BY {', '.join(ordering)} LIMIT ?", [*params, limit],
     ).fetchall()
     scope.source.verify()
-    total_groups = result[0][3] if result else 0
-    scope_rows = result[0][4] if result else 0
-    rows = tuple(row[:3] for row in result)
-    label = group.name if period == "As stored" else f"{group.name} ({period.lower()})"
-    notes = [f"Showing {len(rows):,} of {total_groups:,} groups. Order: {order.lower()}."]
-    if method == "Count values":
+    total_groups = result[0][-2] if result else 0
+    scope_rows = result[0][-1] if result else 0
+    rows = tuple(row[:-2] for row in result)
+    notes = [f"Showing {len(rows):,} of {total_groups:,} groups."]
+    if any(aggregation.method == "Count values" for aggregation in aggregations):
         notes.append("Count values excludes NULL.")
-    elif method != "Count rows":
-        notes.append("The measure excludes NULL, NaN, and infinity.")
-    kind = "line" if period != "As stored" and order == "Group ascending" else "bars"
-    if kind == "line":
-        notes.append("The trend chart omits NULL dates. Timestamps with time zones are grouped in UTC.")
-    points = tuple((value, metric_value) for value, _, metric_value in rows)
+    if numeric_statistics:
+        notes.append("Numeric aggregations other than counts exclude NaN and infinity.")
     return Analysis(
-        f"{metric} by {label}", scope, scope_rows, Table((label, "Group rows", metric), rows),
-        tuple(notes), Chart(kind, label, metric, points) if points else None,
+        f"Aggregations by {', '.join(group_names)}", scope, scope_rows, Table(tuple(headers), rows), tuple(notes),
     )
 
 
